@@ -1,0 +1,185 @@
+import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
+import { ConnectorError } from "../types.js";
+import { isBlockedAddress, isLoopback } from "./address.js";
+
+export interface SafeFetchOptions {
+  /**
+   * Follow redirects for GET and HEAD, at most `maxRedirects`, re-checking every hop.
+   * Anything that carries a body or credentials never follows one: a redirect is an error.
+   */
+  readonly followRedirects?: boolean;
+  readonly maxRedirects?: number;
+  /** Tests only: allow plain http, and loopback addresses, to a local mock server. Refused when NODE_ENV is "production". */
+  readonly allowInsecureLocalhost?: boolean;
+  readonly timeoutMs?: number;
+  readonly maxBytes?: number;
+  /** Test seam: how a host name is resolved. */
+  readonly resolve?: (host: string) => Promise<readonly string[]>;
+}
+
+const REFUSED = "That address is not allowed.";
+const DEFAULT_RESOLVE = async (host: string) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
+
+function refuse(code = "address_blocked"): never {
+  throw new ConnectorError(code, REFUSED);
+}
+
+/** Throws unless `raw` is an https URL (no userinfo) whose every resolved address is public. Returns the addresses to connect to. */
+export async function checkUrl(raw: string | URL, options: SafeFetchOptions = {}): Promise<{ url: URL; addresses: string[] }> {
+  const local = options.allowInsecureLocalhost === true;
+  if (local && process.env.NODE_ENV === "production") throw new ConnectorError("config_invalid", "allowInsecureLocalhost cannot be used in production.");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return refuse("url_invalid");
+  }
+  if (url.username || url.password) return refuse("url_invalid");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return refuse("url_not_https");
+  const addresses = isIP(host) ? [host] : [...(await (options.resolve ?? DEFAULT_RESOLVE)(host).catch(() => []))];
+  if (addresses.length === 0) return refuse("dns_failed");
+  // Every address must be public (or, in tests, loopback): one bad record poisons the name.
+  for (const a of addresses) {
+    if (isBlockedAddress(a) && !(local && isLoopback(a))) return refuse();
+  }
+  return { url, addresses };
+}
+
+interface Hop {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly body: Buffer;
+}
+
+function once(url: URL, address: string, init: { method: string; headers: Headers; body?: Buffer }, o: Required<Pick<SafeFetchOptions, "timeoutMs" | "maxBytes">>, signal?: AbortSignal | null): Promise<Hop> {
+  return new Promise((resolve, reject) => {
+    const secure = url.protocol === "https:";
+    const headers: Record<string, string> = {};
+    init.headers.forEach((v, k) => (headers[k] = v));
+    headers.host = url.host;
+    if (init.body) headers["content-length"] = String(init.body.length);
+    // We connect to the address we checked, not to the name again: nothing can rebind it between check and use.
+    // `agent: false` keeps proxy environment variables out of it.
+    const req = (secure ? httpsRequest : httpRequest)({
+      host: address,
+      port: url.port || (secure ? 443 : 80),
+      method: init.method,
+      path: `${url.pathname}${url.search}`,
+      headers,
+      agent: false,
+      ...(secure ? { servername: isIP(url.hostname) ? undefined : url.hostname } : {}),
+    });
+    const fail = (e: Error) => {
+      req.destroy();
+      reject(e instanceof ConnectorError ? e : new ConnectorError("network_error", "The server could not be reached.", true));
+    };
+    const timer = setTimeout(() => fail(new ConnectorError("timeout", "The server took too long.", true)), o.timeoutMs);
+    const onAbort = () => fail(new ConnectorError("aborted", "Cancelled.", true));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    req.on("error", (e) => {
+      done();
+      fail(e);
+    });
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > o.maxBytes) {
+          done();
+          fail(new ConnectorError("response_too_large", "The response was too large."));
+        } else chunks.push(c);
+      });
+      res.on("error", (e) => {
+        done();
+        fail(e);
+      });
+      res.on("end", () => {
+        done();
+        const h = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          try {
+            h.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+          } catch {
+            /* skip an unparsable header */
+          }
+        }
+        resolve({ status: res.statusCode ?? 0, headers: h, body: Buffer.concat(chunks) });
+      });
+    });
+    req.end(init.body);
+  });
+}
+
+async function bodyOf(init: RequestInit | undefined, headers: Headers): Promise<Buffer | undefined> {
+  const b = init?.body;
+  if (b === undefined || b === null) return undefined;
+  if (typeof b === "string") return Buffer.from(b);
+  if (b instanceof URLSearchParams) {
+    if (!headers.has("content-type")) headers.set("content-type", "application/x-www-form-urlencoded");
+    return Buffer.from(b.toString());
+  }
+  if (b instanceof ArrayBuffer) return Buffer.from(b);
+  if (ArrayBuffer.isView(b)) return Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+  throw new ConnectorError("body_unsupported", "Unsupported request body.");
+}
+
+/**
+ * A fetch that only reaches public addresses: https only, every resolved address checked, the
+ * connection pinned to a checked address, redirects checked per hop (or refused), with a time-out
+ * and a response-size cap. Use one with `followRedirects` for discovery, and one without for every
+ * request that carries credentials, codes or bodies.
+ */
+export function createSafeFetch(options: SafeFetchOptions = {}): typeof fetch {
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const maxBytes = options.maxBytes ?? 1_048_576;
+  const maxRedirects = options.maxRedirects ?? 5;
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (typeof input !== "string" && !(input instanceof URL)) throw new ConnectorError("request_unsupported", "Unsupported request.");
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    const body = await bodyOf(init, headers);
+    const mayFollow = options.followRedirects === true && (method === "GET" || method === "HEAD") && !body;
+    let target: string | URL = input;
+    for (let hop = 0; ; hop += 1) {
+      const { url, addresses } = await checkUrl(target, options);
+      let result: Hop | undefined;
+      let lastError: unknown;
+      for (const address of addresses.slice(0, 3)) {
+        try {
+          result = await once(url, address, { method, headers, body }, { timeoutMs, maxBytes }, init?.signal);
+          break;
+        } catch (e) {
+          lastError = e;
+          if (e instanceof ConnectorError && e.code !== "network_error") throw e;
+        }
+      }
+      if (!result) throw lastError;
+      if ([301, 302, 303, 307, 308].includes(result.status)) {
+        if (!mayFollow) throw new ConnectorError("redirect_refused", "The server tried to redirect, which is not allowed here.");
+        if (hop >= maxRedirects) throw new ConnectorError("too_many_redirects", "Too many redirects.");
+        const location = result.headers.get("location");
+        if (!location) throw new ConnectorError("redirect_refused", "Bad redirect.");
+        const next = new URL(location, url);
+        if (next.origin !== url.origin) {
+          headers.delete("authorization");
+          headers.delete("cookie");
+        }
+        target = next;
+        continue;
+      }
+      const empty = [101, 204, 205, 304].includes(result.status);
+      return new Response(empty ? null : new Uint8Array(result.body), { status: result.status, headers: result.headers });
+    }
+  }) as typeof fetch;
+}
+
+export { isBlockedAddress } from "./address.js";
