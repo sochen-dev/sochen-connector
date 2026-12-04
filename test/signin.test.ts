@@ -483,7 +483,8 @@ describe("the same flow on PostgresStore (PGlite)", () => {
       await refresh;
       expect(await pg.store.getGrant(alice, "mock")).toBeUndefined();
       const stored = JSON.stringify(await pg.sql`select sealed from connector_grants union all select sealed from connector_pending`);
-      expect(stored).not.toContain("at_");
+      // Sealed text is random base64url, so look for a whole mock token (at_ + 24 hex), not the bare prefix.
+      expect(stored).not.toMatch(/at_[0-9a-f]{24}/);
     } finally {
       await env?.close();
       await pg.close();
