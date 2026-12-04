@@ -1,3 +1,4 @@
+import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createSealer } from "../src/crypto/index.js";
 import { KEY_A, KEY_B } from "./helpers/env.js";
@@ -68,5 +69,53 @@ describe("sealing", () => {
     expect(() => createSealer({ current: "k1", keys: { k1: Buffer.alloc(16).toString("base64") } })).toThrow();
     expect(() => createSealer({ current: "k1", keys: {} })).toThrow();
     expect(() => createSealer(undefined as never)).toThrow();
+  });
+});
+
+describe("sealed format v2", () => {
+  // A v1 blob as 0.2.0 wrote it, so the old format stays readable.
+  const v1 = (plaintext: string) => {
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const key = Buffer.from(hkdfSync("sha256", Buffer.from(KEY_A, "base64"), salt, "sochen-connector/v1/record-key", 32));
+    const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    const lp = (p: string) => Buffer.concat([Buffer.from([0, 0, 0, Buffer.byteLength(p)]), Buffer.from(p)]);
+    cipher.setAAD(Buffer.concat(["sochen-connector/v1", "grant", ...ctx, "k1"].map(lp)));
+    const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    return ["v1", "k1", salt, iv, cipher.getAuthTag(), body].map((p, i) => (i < 2 ? p : (p as Buffer).toString("base64url"))).join(".");
+  };
+
+  it("opens v1, calls it stale, and reseal turns it into v2", () => {
+    const s = createSealer(ring);
+    const old = v1("old-token");
+    expect(s.open("grant", ctx, old)).toBe("old-token");
+    expect(s.isStale(old)).toBe(true);
+    const fresh = s.reseal("grant", ctx, old);
+    expect(fresh.startsWith("v2.k1.")).toBe(true);
+    expect(s.isStale(fresh)).toBe(false);
+    expect(s.open("grant", ctx, fresh)).toBe("old-token");
+  });
+
+  it("refuses a flipped commitment byte and any wrong length", () => {
+    const s = createSealer(ring);
+    const parts = s.seal("grant", ctx, "x").split(".");
+    expect(parts).toHaveLength(7);
+    const commit = Buffer.from(parts[4]!, "base64url");
+    commit[0]! ^= 1;
+    expect(() => s.open("grant", ctx, [...parts.slice(0, 4), commit.toString("base64url"), ...parts.slice(5)].join("."))).toThrow(/Unreadable/);
+    for (const [i, len] of [[2, 16], [3, 8], [4, 16], [5, 8]] as const) {
+      const t = [...parts];
+      t[i] = Buffer.from(parts[i]!, "base64url").subarray(0, len).toString("base64url");
+      expect(() => s.open("grant", ctx, t.join("."))).toThrow(/Unreadable/);
+    }
+  });
+
+  it("does not open a v2 blob as v1, or a v1 blob as v2", () => {
+    const s = createSealer(ring);
+    const v2parts = s.seal("grant", ctx, "x").split(".");
+    expect(() => s.open("grant", ctx, ["v1", ...v2parts.slice(1)].join("."))).toThrow();
+    expect(() => s.open("grant", ctx, ["v1", ...v2parts.slice(1, 4), ...v2parts.slice(5)].join("."))).toThrow();
+    const old = v1("x").split(".");
+    expect(() => s.open("grant", ctx, ["v2", ...old.slice(1)].join("."))).toThrow();
   });
 });

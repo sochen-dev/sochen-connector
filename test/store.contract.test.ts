@@ -252,10 +252,11 @@ function contract(name: string, make: () => Promise<{ store: Store; close?: () =
       const before = await s.stats("k2");
       await s.enqueueRevocation({ id: "st-1", principal: p, appId: "notion", sealed: "v1.k1.a.b.c.d", attempts: 1, nextAt: 1, createdAt: 77 });
       await put(s, p, "notion", "v1.k1.a.b.c.d");
-      await put(s, { ...p, id: "stats2" }, "notion", "v1.k2.a.b.c.d");
+      await put(s, { ...p, id: "stats2" }, "notion", "v2.k2.a.b.c.d.e");
+      await put(s, { ...p, id: "stats3" }, "notion", "v1.k2.a.b.c.d"); // current key but old format: still counted
       const after = await s.stats("k2");
       expect(after.revocationsQueued - before.revocationsQueued).toBe(1);
-      expect(after.underOtherKey.grants - before.underOtherKey.grants).toBe(1);
+      expect(after.underOtherKey.grants - before.underOtherKey.grants).toBe(2);
       expect(after.underOtherKey.revocations - before.underOtherKey.revocations).toBe(1);
       expect(after.oldestRevocationAt).toBeLessThanOrEqual(77);
       await s.deleteRevocation("st-1");

@@ -86,7 +86,7 @@ export interface StoreStats {
   readonly revocationsQueued: number;
   /** `createdAt` of the oldest queued revocation. */
   readonly oldestRevocationAt: number | null;
-  /** Sealed records that are not under the key id asked about. */
+  /** Sealed records that are not under the key id asked about, or are in the old v1 format. */
   readonly underOtherKey: { readonly grants: number; readonly clients: number; readonly revocations: number; readonly pending: number };
 }
 

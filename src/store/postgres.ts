@@ -285,10 +285,10 @@ export class PostgresStore implements Store {
     const [r] = await this.sql`select
         (select count(*) from connector_revocations) as queued,
         (select min(created_at) from connector_revocations) as oldest,
-        (select count(*) from connector_grants where split_part(sealed, '.', 2) <> ${keyId}) as grants,
-        (select count(*) from connector_clients where split_part(sealed, '.', 2) <> ${keyId}) as clients,
-        (select count(*) from connector_revocations where split_part(sealed, '.', 2) <> ${keyId}) as revocations,
-        (select count(*) from connector_pending where split_part(sealed, '.', 2) <> ${keyId}) as pending`;
+        (select count(*) from connector_grants where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as grants,
+        (select count(*) from connector_clients where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as clients,
+        (select count(*) from connector_revocations where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as revocations,
+        (select count(*) from connector_pending where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as pending`;
     return { revocationsQueued: num(r!.queued), oldestRevocationAt: numOrNull(r!.oldest), underOtherKey: { grants: num(r!.grants), clients: num(r!.clients), revocations: num(r!.revocations), pending: num(r!.pending) } };
   }
 }

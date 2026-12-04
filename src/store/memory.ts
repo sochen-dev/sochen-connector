@@ -226,7 +226,7 @@ export class MemoryStore implements Store {
   }
 
   async stats(current: string): Promise<StoreStats> {
-    const other = (rows: Iterable<{ sealed: string }>) => [...rows].filter((r) => keyId(r.sealed) !== current).length;
+    const other = (rows: Iterable<{ sealed: string }>) => [...rows].filter((r) => keyId(r.sealed) !== current || r.sealed.startsWith("v1.")).length;
     const queued = [...this.revocations.values()];
     return {
       revocationsQueued: queued.length,
