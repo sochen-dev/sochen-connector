@@ -55,10 +55,38 @@ function cookieValue(request: Request, name: string): string | undefined {
   return undefined;
 }
 
+const MAX_FORM_BYTES = 2048;
+
+/** Reads a small form body, giving up as soon as it passes the cap instead of reading it all first. Null when too large or unreadable. */
+async function readSmallBody(request: Request, max: number): Promise<string | null> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > max) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 export function createHandlers(connector: Connector, options: HttpOptions): Handlers {
   const secure = connector.baseOrigin.startsWith("https:");
   const cookieName = secure ? "__Host-sochen_connector" : "sochen_connector";
   const setCookie = (nonce: string) => `${cookieName}=${nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=900${secure ? "; Secure" : ""}`;
+  const clearCookie = `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
   const who = async (request: Request): Promise<{ ok: true; principal: Principal | null } | { ok: false }> => {
     try {
       return { ok: true, principal: (await options.resolvePrincipal(request)) ?? null };
@@ -78,10 +106,12 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     if (me.principal && !samePrincipal(me.principal, pending.principal)) return errorPage(403);
 
     if (request.method === "GET") {
-      const nonce = randomBytes(32).toString("base64url");
+      const fresh = randomBytes(32).toString("base64url");
       try {
-        if (me.principal) return redirect(await connector.startInBrowser(pendingId, nonce), { "set-cookie": setCookie(nonce) });
-        if (!(await connector.rememberBrowser(pendingId, nonce))) return errorPage();
+        if (me.principal) return redirect(await connector.startInBrowser(pendingId, fresh), { "set-cookie": setCookie(fresh) });
+        // No session: the first browser to open the page keeps its nonce; a reload with its cookie gets the same one back.
+        const nonce = await connector.rememberBrowser(pendingId, fresh, cookieValue(request, cookieName));
+        if (!nonce) return errorPage();
         let account: string;
         try {
           account = await options.describePrincipal(pending.principal);
@@ -103,13 +133,8 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const origin = request.headers.get("origin");
     if (origin !== null && origin !== connector.baseOrigin) return errorPage(403);
     const cookie = cookieValue(request, cookieName);
-    let formNonce: string | null = null;
-    try {
-      const text = await request.text();
-      if (text.length <= 2048) formNonce = new URLSearchParams(text).get("n");
-    } catch {
-      /* fall through */
-    }
+    const text = await readSmallBody(request, MAX_FORM_BYTES);
+    const formNonce = text === null ? null : new URLSearchParams(text).get("n");
     if (!cookie || !formNonce || cookie !== formNonce) return errorPage(403);
     try {
       return redirect(await connector.startInBrowser(pendingId, cookie, { mustMatchRemembered: true }), { "set-cookie": setCookie(cookie) });
@@ -123,7 +148,8 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const me = await who(request);
     try {
       const outcome = await connector.handleCallback(new URL(request.url).searchParams, { cookieNonce: cookieValue(request, cookieName), principal: me.ok ? me.principal : null });
-      return outcome.kind === "redirect" ? redirect(outcome.location) : errorPage();
+      // The nonce has done its job once the callback has been handled.
+      return outcome.kind === "redirect" ? redirect(outcome.location, { "set-cookie": clearCookie }) : errorPage(400);
     } catch {
       return errorPage(500);
     }

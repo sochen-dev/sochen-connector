@@ -68,19 +68,28 @@ export interface Tokens {
   readonly expiresAt: number | null;
 }
 
+/** Tokens the server did issue but that were refused: the caller must revoke them rather than just drop them. */
+export class TokensRefused extends ConnectorError {
+  constructor(code: string, readonly tokens: Tokens) {
+    super(code, "The app granted more than was requested.");
+    this.name = "TokensRefused";
+  }
+}
+
 function toTokens(t: OAuthTokens, now: number, requested: readonly string[] | undefined, previousRefresh?: string): Tokens {
   if (!t.access_token || t.token_type?.toLowerCase() !== "bearer") throw new ConnectorError("token_invalid", "The app sent an unusable token.");
-  // A grant may be narrower than what was asked, never wider.
-  if (requested?.length && t.scope) {
-    const asked = new Set(requested);
-    if (t.scope.split(/\s+/).filter(Boolean).some((s) => !asked.has(s))) throw new ConnectorError("scope_mismatch", "The app granted more than was requested.");
-  }
-  return {
+  const tokens: Tokens = {
     accessToken: t.access_token,
     ...((t.refresh_token ?? previousRefresh) ? { refreshToken: t.refresh_token ?? previousRefresh } : {}),
     ...(t.scope ? { scope: t.scope } : {}),
     expiresAt: typeof t.expires_in === "number" && t.expires_in > 0 ? now + t.expires_in * 1000 : null,
   };
+  // A grant may be narrower than what was asked, never wider.
+  if (requested?.length && t.scope) {
+    const asked = new Set(requested);
+    if (t.scope.split(/\s+/).filter(Boolean).some((s) => !asked.has(s))) throw new TokensRefused("scope_mismatch", tokens);
+  }
+  return tokens;
 }
 
 export async function exchange(server: ValidatedServer, client: OAuthClientInformationMixed, code: string, verifier: string, redirectUri: string, resource: string, requested: readonly string[] | undefined, now: number, fetchFn: typeof fetch): Promise<Tokens> {
@@ -93,13 +102,17 @@ export async function exchange(server: ValidatedServer, client: OAuthClientInfor
   return toTokens(t, now, requested);
 }
 
-/** Throws ConnectorError with code "invalid_grant" when the server says the refresh token is dead, else a retryable error. */
+/**
+ * Throws ConnectorError with code "invalid_grant" when the server says the refresh token is dead,
+ * "invalid_client" when it no longer knows this application's registration, else a retryable error.
+ */
 export async function refresh(server: ValidatedServer, client: OAuthClientInformationMixed, refreshToken: string, resource: string, requested: readonly string[] | undefined, now: number, fetchFn: typeof fetch): Promise<Tokens> {
   let t: OAuthTokens;
   try {
     t = await refreshAuthorization(server.issuer, { metadata: server.metadata, clientInformation: client, refreshToken, resource: new URL(resource), fetchFn });
   } catch (e) {
-    if (e instanceof InvalidGrantError || e instanceof InvalidClientError || e instanceof UnauthorizedClientError) throw new ConnectorError("invalid_grant", "The sign-in is no longer valid.");
+    if (e instanceof InvalidClientError) throw new ConnectorError("invalid_client", "The app no longer recognises this application.");
+    if (e instanceof InvalidGrantError || e instanceof UnauthorizedClientError) throw new ConnectorError("invalid_grant", "The sign-in is no longer valid.");
     throw new ConnectorError("refresh_unavailable", "Could not renew the sign-in just now.", true);
   }
   return toTokens(t, now, requested, refreshToken);

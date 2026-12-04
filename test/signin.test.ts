@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { clientKeyOf } from "../src/oauth/flow.js";
 import { AuthorizationRequiredError } from "../src/types.js";
 import { makePglite } from "./helpers/pglite.js";
 import { alice, BASE, bob, browserSignIn, EVE_CALLBACK, header, makeEnv, type Env } from "./helpers/env.js";
 
 let env: Env;
 afterEach(async () => env?.close());
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const signedIn = async (e: Env, who = alice) => (await e.connector.completeSignIn({ principal: who, appId: "mock", pendingId: (await browserSignIn(e, who)).params!.connector! }));
 
 const expectCode = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
 
@@ -182,11 +186,57 @@ describe("A1: whoever is in the browser must be the person who started it", () =
     expect((await post({ body: `n=${nonce}` })).status).toBe(403);
     expect((await post({ body: "n=wrong", headers: { cookie } })).status).toBe(403);
     expect((await post({ body: `n=${nonce}`, headers: { cookie, origin: "https://evil.example" } })).status).toBe(403);
+    expect((await post({ body: `n=${nonce}${"x".repeat(3000)}`, headers: { cookie } })).status).toBe(403); // body over the 2 KB cap
+    // Someone else opening the link later (a preview bot, say) can't replace the first browser's nonce; a reload with its cookie still works.
+    expect((await env.handlers.start(new Request(begun.startUrl))).status).toBe(400);
+    const reload = await env.handlers.start(new Request(begun.startUrl, { headers: { cookie } }));
+    expect(reload.status).toBe(200);
+    expect(await reload.text()).toContain(nonce);
     const ok = await post({ body: `n=${nonce}`, headers: { cookie } });
     expect(ok.status).toBe(303);
     expect(ok.headers.get("location")).toContain(env.mock.origin);
+    // The whole way through: authorize, then the callback in the same browser, which still has no session.
+    const back = (await fetch(ok.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+    const cb = await env.handlers.callback(new Request(back, { headers: { cookie } }));
+    expect(cb.status).toBe(303);
+    expect(cb.headers.get("set-cookie")).toContain("Max-Age=0"); // the nonce is cleared once used
+    const pendingId = new URL(cb.headers.get("location")!).searchParams.get("connector")!;
+    const token = await env.connector.completeSignIn({ principal: alice, appId: "mock", pendingId });
+    expect(env.mock.accepts(token.token)).toBe(true);
     // Single use.
     expect((await env.handlers.start(new Request(begun.startUrl, { headers: { "x-user": header(alice) } }))).status).toBe(400);
+  });
+});
+
+describe("sign-in confirmed on the start page", () => {
+  const confirm = async (e: Env) => {
+    const begun = await e.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
+    const page = await e.handlers.start(new Request(begun.startUrl));
+    const cookie = page.headers.get("set-cookie")!.split(";")[0]!;
+    const nonce = /name="n" value="([^"]+)"/.exec(await page.text())![1]!;
+    const ok = await e.handlers.start(new Request(begun.startUrl, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: `n=${nonce}` }));
+    const back = (await fetch(ok.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+    return { begun, cookie, back };
+  };
+
+  it("at the callback, a person who is signed in to the host as someone else is still refused", async () => {
+    env = await makeEnv();
+    const { begun, cookie, back } = await confirm(env);
+    const cb = await env.handlers.callback(new Request(back, { headers: { cookie, "x-user": header(bob) } }));
+    const pendingId = new URL(cb.headers.get("location")!).searchParams.get("connector")!;
+    await expectCode(env.connector.completeSignIn({ principal: alice, appId: "mock", pendingId }), "principal_mismatch");
+    expect(pendingId).toBe(begun.pendingId);
+    expect(env.mock.counts.codeExchange).toBe(0);
+  });
+
+  it("a sign-in that was started with a session is not accepted at a browser that has none", async () => {
+    env = await makeEnv();
+    const begun = await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
+    const start = await env.handlers.start(new Request(begun.startUrl, { headers: { "x-user": header(alice) } }));
+    const back = (await fetch(start.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+    const cb = await env.handlers.callback(new Request(back, { headers: { cookie: start.headers.get("set-cookie")!.split(";")[0]! } }));
+    await expectCode(env.connector.completeSignIn({ principal: alice, appId: "mock", pendingId: new URL(cb.headers.get("location")!).searchParams.get("connector")! }), "principal_mismatch");
+    expect(env.mock.counts.codeExchange).toBe(0);
   });
 });
 
@@ -223,6 +273,9 @@ describe("A2: the servers must match the catalog's pins", () => {
     const r = await browserSignIn(env, alice);
     await expectCode(env.connector.completeSignIn({ principal: alice, appId: "mock", pendingId: r.params!.connector! }), "scope_mismatch");
     expect(await env.store.getGrant(alice, "mock")).toBeUndefined();
+    // What the server issued is revoked, not just dropped.
+    expect(env.mock.issued.every((t) => !env.mock.accepts(t))).toBe(true);
+    expect(env.mock.issued).toHaveLength(1);
   });
 
   it("drift in the token endpoint at refresh time means signing in again", async () => {
@@ -307,12 +360,105 @@ describe("state and callback URL", () => {
     }
   });
 
+  it("one person using up their own limit does not stop anyone else from signing in", async () => {
+    env = await makeEnv({ config: { limits: { pendingPerPrincipalPerHour: 2, pendingGlobalPerMinute: 4 } } });
+    await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
+    await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
+    for (let i = 0; i < 10; i += 1) await expectCode(env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK }), "rate_limited");
+    await env.connector.beginSignIn({ principal: bob, appId: "mock", callbackUrl: EVE_CALLBACK });
+  });
+
   it("rate limits sign-in starts per person", async () => {
     env = await makeEnv({ config: { limits: { pendingPerPrincipalPerHour: 2 } } });
     await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
     await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
     await expectCode(env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK }), "rate_limited");
     await env.connector.beginSignIn({ principal: bob, appId: "mock", callbackUrl: EVE_CALLBACK });
+  });
+});
+
+describe("refreshing and replacing grants", () => {
+  it("a refresh that loses the compare-and-set queues revocation of the tokens it just got", async () => {
+    env = await makeEnv();
+    await signedIn(env);
+    env.now.t += 3_600_000;
+    env.mock.tokenDelayMs = 300;
+    env.mock.failRevoke = true;
+    const refresh = env.connector.getAccessToken(alice, "mock").then(() => "ok", (e) => e);
+    await sleep(80);
+    // The lease ran out and someone else took it (and let it go): the refresher's write must fail.
+    await env.store.acquireLease(alice, "mock", "other", env.now.t + 60_000, 15_000);
+    await env.store.releaseLease(alice, "mock", "other");
+    await refresh;
+    const fresh = env.mock.issued[1]!; // the tokens from the refresh that lost
+    expect(env.mock.accepts(fresh)).toBe(true);
+    expect((await env.store.dueRevocations(Infinity, 10)).length).toBeGreaterThan(0);
+    env.mock.failRevoke = false;
+    env.now.t += 3_600_000;
+    await env.connector.processRevocations();
+    expect(env.mock.accepts(fresh)).toBe(false);
+  });
+
+  it("a second sign-in for the same app replaces the grant and revokes the old tokens", async () => {
+    env = await makeEnv();
+    const first = await signedIn(env);
+    const second = await signedIn(env);
+    expect(second.token).not.toBe(first.token);
+    expect(env.mock.accepts(first.token)).toBe(false);
+    expect(env.mock.accepts(second.token)).toBe(true);
+    expect((await env.store.getGrant(alice, "mock"))!.version).toBe(2);
+    expect(await env.connector.listConnected(alice)).toHaveLength(1);
+  });
+
+  it("a sign-in that finishes after the account was deleted stores nothing and revokes what it got", async () => {
+    env = await makeEnv();
+    const begun = await env.connector.beginSignIn({ principal: alice, appId: "mock", callbackUrl: EVE_CALLBACK });
+    const start = await env.handlers.start(new Request(begun.startUrl, { headers: { "x-user": header(alice) } }));
+    const back = (await fetch(start.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+    env.mock.tokenDelayMs = 300;
+    const callback = env.handlers.callback(new Request(back, { headers: { "x-user": header(alice), cookie: start.headers.get("set-cookie")!.split(";")[0]! } }));
+    await sleep(100); // the code exchange is in flight
+    await env.connector.deleteAllForPrincipal(alice);
+    await callback;
+    expect(await env.store.getGrant(alice, "mock")).toBeUndefined();
+    expect(env.mock.issued).toHaveLength(1);
+    expect(env.mock.accepts(env.mock.issued[0]!)).toBe(false);
+    expect(env.connected).toEqual([]);
+  });
+
+  it("a refresh that fails on the app's metadata, not on a refusal, keeps the grant", async () => {
+    env = await makeEnv();
+    await signedIn(env);
+    env.now.t += 3_600_000;
+    env.mock.asOverrides.code_challenge_methods_supported = ["plain"];
+    await expectCode(env.connector.getAccessToken(alice, "mock"), "refresh_unavailable");
+    const kept = (await env.store.getGrant(alice, "mock"))!;
+    expect(kept.leaseOwner).toBeNull();
+    delete env.mock.asOverrides.code_challenge_methods_supported;
+    expect(env.mock.accepts((await env.connector.getAccessToken(alice, "mock")).token)).toBe(true);
+    expect(env.mock.counts.refresh).toBe(1);
+  });
+
+  it("a registration the server forgot (or that can't be read) is replaced on the next sign-in, and no grant is dropped", async () => {
+    env = await makeEnv();
+    const old = await signedIn(env);
+    const key = clientKeyOf(env.mock.issuer, `${BASE}/api/connector/callback`);
+    env.now.t += 3_600_000;
+    env.mock.rejectClient = true;
+    await expect(env.connector.getAccessToken(alice, "mock")).rejects.toBeInstanceOf(AuthorizationRequiredError);
+    expect(await env.store.getGrant(alice, "mock")).toBeDefined(); // not dropped
+    env.mock.rejectClient = false;
+    // The next sign-in registers again and replaces the dead record; finishing it replaces her old grant.
+    const fresh = await signedIn(env);
+    expect(env.mock.counts.register).toBe(2);
+    expect(env.mock.accepts(old.token)).toBe(false);
+    expect(env.mock.accepts(fresh.token)).toBe(true);
+    // Same when the record can't be opened at all.
+    const rec = (await env.store.getClient(key))!;
+    await env.store.updateClientSealed(key, rec.sealed, "garbage");
+    await signedIn(env, bob);
+    expect(env.mock.counts.register).toBe(3);
+    expect((await env.store.getClient(key))!.sealed).not.toBe("garbage");
   });
 });
 

@@ -12,7 +12,7 @@ export class MemoryStore implements Store {
   private grants = new Map<string, GrantRecord>();
   private revocations = new Map<string, RevocationRecord>();
   private audit: AuditRecord[] = [];
-  private counters = new Map<string, { start: number; count: number }>();
+  private counters = new Map<string, { start: number; windowMs: number; count: number }>();
 
   async getClient(key: string) {
     return clone(this.clients.get(key));
@@ -48,9 +48,10 @@ export class MemoryStore implements Store {
     for (const p of this.pending.values()) if (p.stateHash === stateHash) return clone(p);
     return undefined;
   }
-  async transitionPending(id: string, from: readonly string[], patch: { status: PendingRecord["status"]; nonceHash?: string | null; outcome?: string | null; sealed?: string }) {
+  async transitionPending(id: string, from: readonly string[], patch: { status: PendingRecord["status"]; nonceHash?: string | null; outcome?: string | null; sealed?: string }, expectNonceHash?: string | null) {
     const p = this.pending.get(id);
     if (!p || !from.includes(p.status)) return false;
+    if (expectNonceHash !== undefined && p.nonceHash !== expectNonceHash) return false;
     this.pending.set(id, {
       ...p,
       status: patch.status,
@@ -61,7 +62,7 @@ export class MemoryStore implements Store {
     return true;
   }
   async countPendingSince(principal: Principal, since: number) {
-    return [...this.pending.values()].filter((p) => pkey(p.principal) === pkey(principal) && p.createdAt >= since).length;
+    return [...this.pending.values()].filter((p) => pkey(p.principal) === pkey(principal) && p.createdAt >= since && (p.status === "created" || p.status === "started")).length;
   }
   async deletePendingFor(principal: Principal) {
     let n = 0;
@@ -80,12 +81,23 @@ export class MemoryStore implements Store {
   async listGrants(principal: Principal) {
     return clone([...this.grants.values()].filter((g) => pkey(g.principal) === pkey(principal)));
   }
+  private writtenByIsLive(record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">): boolean {
+    const p = this.pending.get(record.writtenBy);
+    return !!p && p.status === "succeeded" && pkey(p.principal) === pkey(record.principal) && p.appId === record.appId;
+  }
   async insertGrant(record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
     const key = pk(record.principal, record.appId);
-    const old = this.grants.get(key);
-    const grant: GrantRecord = { ...clone(record), version: (old?.version ?? 0) + 1, leaseOwner: null, leaseExpires: null };
+    if (this.grants.has(key) || !this.writtenByIsLive(record)) return undefined;
+    const grant: GrantRecord = { ...clone(record), version: 1, leaseOwner: null, leaseExpires: null };
     this.grants.set(key, grant);
     return clone(grant);
+  }
+  async casReplaceGrant(principal: Principal, appId: string, expect: { version: number; owner: string }, record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
+    const key = pk(principal, appId);
+    const g = this.grants.get(key);
+    if (!g || g.version !== expect.version || g.leaseOwner !== expect.owner || !this.writtenByIsLive(record)) return false;
+    this.grants.set(key, { ...clone(record), version: g.version + 1, leaseOwner: null, leaseExpires: null });
+    return true;
   }
   async acquireLease(principal: Principal, appId: string, owner: string, now: number, ttlMs: number) {
     const key = pk(principal, appId);
@@ -169,11 +181,16 @@ export class MemoryStore implements Store {
 
   async bumpCounter(key: string, windowMs: number, now: number) {
     const c = this.counters.get(key);
-    if (!c || c.start + windowMs <= now) {
-      this.counters.set(key, { start: now, count: 1 });
+    if (!c || c.start + c.windowMs <= now) {
+      this.counters.set(key, { start: now, windowMs, count: 1 });
       return 1;
     }
     c.count += 1;
     return c.count;
+  }
+  async purgeCounters(now: number) {
+    let n = 0;
+    for (const [k, c] of this.counters) if (c.start + c.windowMs <= now) (this.counters.delete(k), (n += 1));
+    return n;
   }
 }

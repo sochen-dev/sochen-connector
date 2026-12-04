@@ -6,6 +6,8 @@ import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord,
 type Sql = postgres.Sql;
 type Row = Record<string, any>;
 
+/** Arbitrary constant: the advisory lock migrations take. */
+const MIGRATION_LOCK = 5_839_201_177;
 const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
 
 const num = (v: unknown): number => Number(v);
@@ -63,20 +65,23 @@ const revocationOf = (r: Row): RevocationRecord => ({
 export class PostgresStore implements Store {
   constructor(private readonly sql: Sql) {}
 
-  /** Applies the SQL files in `migrations/` that haven't run yet, in name order. */
+  /**
+   * Applies the SQL files in `migrations/` that haven't run yet, in name order. Instances starting
+   * at the same time take turns: the whole run is one transaction under an advisory lock.
+   */
   async migrate(): Promise<void> {
-    const sql = this.sql;
-    await sql`create table if not exists connector_migrations (name text primary key, applied_at bigint not null)`;
     const names = (await readdir(MIGRATIONS_DIR)).filter((n) => n.endsWith(".sql")).sort();
-    for (const name of names) {
-      const done = await sql`select 1 from connector_migrations where name = ${name}`;
-      if (done.length > 0) continue;
-      const text = await readFile(new URL(name, MIGRATIONS_DIR), "utf8");
-      await sql.begin(async (tx) => {
-        await tx.unsafe(text);
+    const texts = await Promise.all(names.map((n) => readFile(new URL(n, MIGRATIONS_DIR), "utf8")));
+    await this.sql.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${MIGRATION_LOCK})`;
+      await tx`create table if not exists connector_migrations (name text primary key, applied_at bigint not null)`;
+      for (const [i, name] of names.entries()) {
+        const done = await tx`select 1 from connector_migrations where name = ${name}`;
+        if (done.length > 0) continue;
+        await tx.unsafe(texts[i]!);
         await tx`insert into connector_migrations (name, applied_at) values (${name}, ${Date.now()})`;
-      });
-    }
+      }
+    });
   }
 
   async getClient(key: string) {
@@ -111,19 +116,21 @@ export class PostgresStore implements Store {
     const [r] = await this.sql`select * from connector_pending where state_hash = ${stateHash}`;
     return r ? pendingOf(r) : undefined;
   }
-  async transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }) {
+  async transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }, expectNonceHash?: string | null) {
     const setNonce = patch.nonceHash !== undefined;
+    const checkNonce = expectNonceHash !== undefined;
     const setOutcome = patch.outcome !== undefined;
     const r = await this.sql`update connector_pending set
         status = ${patch.status},
         nonce_hash = case when ${setNonce} then ${patch.nonceHash ?? null} else nonce_hash end,
         outcome = case when ${setOutcome} then ${patch.outcome ?? null} else outcome end,
         sealed = coalesce(${patch.sealed ?? null}, sealed)
-      where id = ${id} and status = any(${this.sql.array([...from])}) returning id`;
+      where id = ${id} and status = any(${this.sql.array([...from])})
+        and (${checkNonce} = false or nonce_hash is not distinct from ${expectNonceHash ?? null}::text) returning id`;
     return r.length === 1;
   }
   async countPendingSince(principal: Principal, since: number) {
-    const [r] = await this.sql`select count(*)::int as n from connector_pending where principal_issuer = ${principal.issuer} and principal_id = ${principal.id} and created_at >= ${since}`;
+    const [r] = await this.sql`select count(*)::int as n from connector_pending where principal_issuer = ${principal.issuer} and principal_id = ${principal.id} and created_at >= ${since} and status in ('created', 'started')`;
     return num(r!.n);
   }
   async deletePendingFor(principal: Principal) {
@@ -144,12 +151,20 @@ export class PostgresStore implements Store {
   }
   async insertGrant(g: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
     const [r] = await this.sql`insert into connector_grants (principal_issuer, principal_id, app_id, sealed, expires_at, scopes, client_key, written_by, version, created_at, updated_at)
-      values (${g.principal.issuer}, ${g.principal.id}, ${g.appId}, ${g.sealed}, ${g.expiresAt}, ${this.sql.array([...g.scopes])}, ${g.clientKey}, ${g.writtenBy}, 1, ${g.createdAt}, ${g.updatedAt})
-      on conflict (principal_issuer, principal_id, app_id) do update set
-        sealed = excluded.sealed, expires_at = excluded.expires_at, scopes = excluded.scopes, client_key = excluded.client_key,
-        written_by = excluded.written_by, version = connector_grants.version + 1, lease_owner = null, lease_expires = null, updated_at = excluded.updated_at
+      select ${g.principal.issuer}::text, ${g.principal.id}::text, ${g.appId}::text, ${g.sealed}::text, ${g.expiresAt}::bigint, ${this.sql.array([...g.scopes])}::text[], ${g.clientKey}::text, ${g.writtenBy}::text, 1, ${g.createdAt}::bigint, ${g.updatedAt}::bigint
+      where exists (select 1 from connector_pending where id = ${g.writtenBy} and status = 'succeeded' and principal_issuer = ${g.principal.issuer} and principal_id = ${g.principal.id} and app_id = ${g.appId})
+      on conflict (principal_issuer, principal_id, app_id) do nothing
       returning *`;
-    return grantOf(r!);
+    return r ? grantOf(r) : undefined;
+  }
+  async casReplaceGrant(p: Principal, appId: string, expect: { version: number; owner: string }, g: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
+    const r = await this.sql`update connector_grants set
+        sealed = ${g.sealed}, expires_at = ${g.expiresAt}, scopes = ${this.sql.array([...g.scopes])}, client_key = ${g.clientKey}, written_by = ${g.writtenBy},
+        version = version + 1, lease_owner = null, lease_expires = null, created_at = ${g.createdAt}, updated_at = ${g.updatedAt}
+      where principal_issuer = ${p.issuer} and principal_id = ${p.id} and app_id = ${appId} and version = ${expect.version} and lease_owner = ${expect.owner}
+        and exists (select 1 from connector_pending where id = ${g.writtenBy} and status = 'succeeded' and principal_issuer = ${p.issuer} and principal_id = ${p.id} and app_id = ${appId})
+      returning version`;
+    return r.length === 1;
   }
   async acquireLease(p: Principal, appId: string, owner: string, now: number, ttlMs: number) {
     const [r] = await this.sql`update connector_grants set lease_owner = ${owner}, lease_expires = ${now + ttlMs}
@@ -234,11 +249,16 @@ export class PostgresStore implements Store {
   }
 
   async bumpCounter(key: string, windowMs: number, now: number) {
-    const [r] = await this.sql`insert into connector_counters (key, window_start, count) values (${key}, ${now}, 1)
+    const [r] = await this.sql`insert into connector_counters (key, window_start, window_ms, count) values (${key}, ${now}, ${windowMs}, 1)
       on conflict (key) do update set
-        count = case when connector_counters.window_start + ${windowMs} <= ${now} then 1 else connector_counters.count + 1 end,
-        window_start = case when connector_counters.window_start + ${windowMs} <= ${now} then ${now} else connector_counters.window_start end
+        count = case when connector_counters.window_start + connector_counters.window_ms <= ${now} then 1 else connector_counters.count + 1 end,
+        window_start = case when connector_counters.window_start + connector_counters.window_ms <= ${now} then ${now} else connector_counters.window_start end,
+        window_ms = case when connector_counters.window_start + connector_counters.window_ms <= ${now} then ${windowMs} else connector_counters.window_ms end
       returning count`;
     return num(r!.count);
+  }
+  async purgeCounters(now: number) {
+    const r = await this.sql`delete from connector_counters where window_start + window_ms <= ${now} returning key`;
+    return r.length;
   }
 }

@@ -23,6 +23,8 @@ export interface GrantPayload {
   readonly server: ValidatedServer;
   /** The resource indicator sent to the server (RFC 8707). */
   readonly resource: string;
+  /** The client id the tokens were issued to: a refresh token only works with the registration it came from. */
+  readonly clientId?: string;
 }
 
 /** What a pending sign-in holds, sealed. */
@@ -35,4 +37,6 @@ export interface PendingPayload {
   readonly server: ValidatedServer;
   readonly resource: string;
   readonly scope?: string;
+  /** Set when the person confirmed on the start page without a session in that browser: the callback then accepts a browser with none either. */
+  readonly confirmedWithoutSession?: boolean;
 }

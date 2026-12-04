@@ -84,6 +84,10 @@ function once(url: URL, address: string, init: { method: string; headers: Header
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     };
+    if (signal?.aborted) {
+      done();
+      onAbort();
+    }
     req.on("error", (e) => {
       done();
       fail(e);

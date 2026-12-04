@@ -14,6 +14,10 @@ export class MockServer {
   issParam = true;
   failRevoke = false;
   grantedScope = "data:read_write";
+  /** Refresh requests answer invalid_client, as when the server forgot this application's registration. */
+  rejectClient = false;
+  /** Every access token this server has issued, in order. */
+  issued: string[] = [];
   counts = { register: 0, authorize: 0, codeExchange: 0, refresh: 0, revoke: 0 };
   lastAuthorize: URLSearchParams | undefined;
   lastTokenBody: URLSearchParams | undefined;
@@ -64,6 +68,7 @@ export class MockServer {
     const access = `at_${randomBytes(12).toString("hex")}`;
     const refresh = `rt_${randomBytes(12).toString("hex")}`;
     this.accessTokens.add(access);
+    this.issued.push(access);
     this.refreshTokens.add(refresh);
     return { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: this.expiresIn, scope: this.grantedScope, client_id: clientId };
   }
@@ -131,6 +136,7 @@ export class MockServer {
       }
       if (form.get("grant_type") === "refresh_token") {
         this.counts.refresh += 1;
+        if (this.rejectClient) return this.json(res, 401, { error: "invalid_client" });
         const rt = form.get("refresh_token") ?? "";
         if (!this.refreshTokens.delete(rt)) return this.json(res, 400, { error: "invalid_grant" });
         return this.json(res, 200, this.mint(form.get("client_id") ?? ""));

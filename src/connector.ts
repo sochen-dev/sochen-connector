@@ -9,7 +9,7 @@ import { discoverServer, drifted, resourceOf } from "./oauth/discovery.js";
 import * as flow from "./oauth/flow.js";
 import type { GrantPayload, PendingPayload } from "./oauth/types.js";
 import { decide as decidePolicy, type PolicyHooks, type PolicyInput, type PolicyResult } from "./policy/index.js";
-import type { PendingRecord, Store } from "./store/types.js";
+import type { ClientRecord, PendingRecord, Store } from "./store/types.js";
 import { assertPrincipal, AuthorizationRequiredError, ConnectorError, type Principal, samePrincipal } from "./types.js";
 
 export interface ConnectorHooks extends PolicyHooks {
@@ -62,7 +62,12 @@ export type CallbackOutcome = { readonly kind: "redirect"; readonly location: st
 
 const PENDING_TTL_MS = 15 * 60_000;
 const LEASE_MS = 15_000;
-const REFRESH_DEADLINE_MS = 10_000;
+/**
+ * One deadline covers a whole refresh: discovery, the client lookup and the token call share it.
+ * It is well inside the 15 s lease, so the holder has stopped (and can still write back under its
+ * lease) before anyone else may take the lease over.
+ */
+const REFRESH_DEADLINE_MS = 8_000;
 const RENEW_EARLY_MS = 60_000;
 const HOUR = 3_600_000;
 /** Codes a provider may send as `error`. Anything else becomes "server_error". Free text is never kept. */
@@ -71,8 +76,9 @@ const PROVIDER_ERRORS = new Set(["access_denied", "invalid_request", "unauthoriz
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const b64u = (n: number) => randomBytes(n).toString("base64url");
 
-function withDeadline(fetchFn: typeof fetch, ms: number): typeof fetch {
-  const signal = AbortSignal.timeout(ms);
+const withDeadline = (fetchFn: typeof fetch, ms: number): typeof fetch => withSignal(fetchFn, AbortSignal.timeout(ms));
+
+function withSignal(fetchFn: typeof fetch, signal: AbortSignal): typeof fetch {
   return ((input: string | URL | Request, init?: RequestInit) => fetchFn(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal })) as typeof fetch;
 }
 
@@ -210,11 +216,12 @@ export class Connector {
 
     const who = flow.sha256(JSON.stringify([principal.issuer, principal.id]));
     const now = this.now();
-    await this.limit("pending:global", 60_000, this.limits.pendingGlobalPerMinute);
-    await this.limit(`pending:p:${who}`, HOUR, this.limits.pendingPerPrincipalPerHour);
+    // One person's limits come first: an attempt they are refused for never counts against everyone else's.
     if ((await this.store.countPendingSince(principal, now - PENDING_TTL_MS)) >= this.limits.openPendingPerPrincipal) {
       throw new ConnectorError("rate_limited", "Too many sign-ins are open. Finish or wait.", true);
     }
+    await this.limit(`pending:p:${who}`, HOUR, this.limits.pendingPerPrincipalPerHour);
+    await this.limit("pending:global", 60_000, this.limits.pendingGlobalPerMinute);
 
     const server = await discoverServer(app, { fetch: this.discoveryFetch, allowInsecureLocalhost: this.allowInsecureLocalhost });
     const scope = app.scopes?.join(" ");
@@ -243,38 +250,63 @@ export class Connector {
     return { pendingId, startUrl: this.startUrl(pendingId), expiresAt: now + PENDING_TTL_MS };
   }
 
+  /** Reads the shared registration. `info` is set only when it is present, readable, marked alive and not expired. */
+  private async readClient(key: string, issuer: string): Promise<{ rec: ClientRecord | undefined; info: OAuthClientInformationMixed | undefined }> {
+    const rec = await this.store.getClient(key);
+    if (!rec) return { rec, info: undefined };
+    try {
+      const info = JSON.parse(this.sealer.open("client", this.clientFields(issuer, this.redirectUri), rec.sealed)) as OAuthClientInformationMixed & { dead?: boolean; client_secret_expires_at?: number };
+      if (info.dead === true || (info.client_secret_expires_at && info.client_secret_expires_at * 1000 <= this.now())) return { rec, info: undefined };
+      return { rec, info };
+    } catch {
+      return { rec, info: undefined };
+    }
+  }
+
+  /**
+   * The shared registration for this server, registering (or re-registering) when there is none
+   * that works. A record that is dead, expired or unreadable is replaced by compare-and-set on the
+   * value that was read, so two instances can't clobber each other's new registration.
+   */
   private async ensureClient(app: CatalogApp, server: PendingPayload["server"], principal: Principal, who: string, scope: string | undefined): Promise<{ key: string; info: OAuthClientInformationMixed }> {
     const key = flow.clientKeyOf(server.issuer, this.redirectUri);
     const fields = this.clientFields(server.issuer, this.redirectUri);
-    const read = async (): Promise<OAuthClientInformationMixed | undefined> => {
-      const rec = await this.store.getClient(key);
-      if (!rec) return undefined;
-      try {
-        const info = JSON.parse(this.sealer.open("client", fields, rec.sealed)) as OAuthClientInformationMixed & { client_secret_expires_at?: number };
-        if (info.client_secret_expires_at && info.client_secret_expires_at * 1000 <= this.now()) return undefined;
-        return info;
-      } catch {
-        return undefined;
-      }
-    };
-    const existing = await read();
-    if (existing) return { key, info: existing };
+    const existing = await this.readClient(key, server.issuer);
+    if (existing.info) return { key, info: existing.info };
 
     // Registration is serialized per authorization server, and counted.
     return this.exclusive(`register:${server.issuer}`, async () => {
-      const again = await read();
-      if (again) return { key, info: again };
+      const again = await this.readClient(key, server.issuer);
+      if (again.info) return { key, info: again.info };
       let info: OAuthClientInformationMixed;
       if (this.identity.metadataUrl && server.cimdSupported && (this.identity.metadataUrl.startsWith("https://") || this.allowInsecureLocalhost)) {
         info = { client_id: this.identity.metadataUrl };
       } else {
-        await this.limit(`register:i:${flow.sha256(server.issuer)}`, HOUR, this.limits.registrationsPerIssuerPerHour);
+        // The person's own limit first, then the server-wide one.
         await this.limit(`register:p:${who}`, HOUR, this.limits.registrationsPerPrincipalPerHour);
+        await this.limit(`register:i:${flow.sha256(server.issuer)}`, HOUR, this.limits.registrationsPerIssuerPerHour);
         info = await flow.register(server, this.identity, this.redirectUri, scope, this.strictFetch);
       }
-      const stored = await this.store.insertClient({ key, issuer: server.issuer, redirectUri: this.redirectUri, sealed: this.sealer.seal("client", fields, JSON.stringify(info)), createdAt: this.now() });
-      return { key, info: JSON.parse(this.sealer.open("client", fields, stored.sealed)) as OAuthClientInformationMixed };
+      const sealed = this.sealer.seal("client", fields, JSON.stringify(info));
+      if (again.rec) {
+        if (!(await this.store.updateClientSealed(key, again.rec.sealed, sealed))) {
+          const won = await this.readClient(key, server.issuer); // another instance replaced it first
+          if (won.info) return { key, info: won.info };
+          throw new ConnectorError("registration_failed", "The app's registration could not be saved. Try again.", true);
+        }
+        return { key, info };
+      }
+      await this.store.insertClient({ key, issuer: server.issuer, redirectUri: this.redirectUri, sealed, createdAt: this.now() });
+      const stored = await this.readClient(key, server.issuer); // ours, or another instance's if it got there first
+      if (!stored.info) throw new ConnectorError("registration_failed", "The app's registration could not be saved. Try again.", true);
+      return { key, info: stored.info };
     });
+  }
+
+  /** The registration no longer works at the server. Marks it dead (compare-and-set on what was used) so the next sign-in registers a new one. */
+  private async markClientDead(key: string, issuer: string, usedSealed: string): Promise<void> {
+    const dead = this.sealer.seal("client", this.clientFields(issuer, this.redirectUri), JSON.stringify({ dead: true, at: this.now() }));
+    await this.store.updateClientSealed(key, usedSealed, dead);
   }
 
   /** What the start page may show about a pending sign-in. Never any secret. */
@@ -285,16 +317,26 @@ export class Connector {
     return app ? { app, principal: p.principal, status: p.status } : undefined;
   }
 
-  /** The interstitial path: remember which browser was shown the page. Only while the sign-in hasn't started. */
-  async rememberBrowser(pendingId: string, nonce: string): Promise<boolean> {
+  /**
+   * The interstitial path: remember which browser was shown the page, and return the nonce to put
+   * in its form and cookie. The first browser's nonce is kept until it is used or the sign-in
+   * expires: a second visit only gets the page back if it carries that browser's cookie (a reload),
+   * so someone else opening the link later can't replace it. Undefined when the page can't be shown.
+   */
+  async rememberBrowser(pendingId: string, fresh: string, cookieNonce?: string): Promise<string | undefined> {
     const p = await this.store.getPending(pendingId);
-    if (!p || this.now() >= p.expiresAt) return false;
-    return this.store.transitionPending(pendingId, ["created"], { status: "created", nonceHash: flow.sha256(nonce) });
+    if (!p || this.now() >= p.expiresAt || p.status !== "created") return undefined;
+    if (p.nonceHash === null) {
+      return (await this.store.transitionPending(pendingId, ["created"], { status: "created", nonceHash: flow.sha256(fresh) }, null)) ? fresh : undefined;
+    }
+    return cookieNonce && flow.sha256(cookieNonce) === p.nonceHash ? cookieNonce : undefined;
   }
 
   /**
    * Single use: moves the sign-in to "started", binds it to this browser's nonce, and returns the
    * authorization server's URL to send the browser to. The caller has already checked the person.
+   * With `mustMatchRemembered` (the confirm page's Continue button) the sign-in also records that
+   * it was confirmed without a session, which is what lets the callback accept a browser with none.
    */
   async startInBrowser(pendingId: string, nonce: string, opts: { mustMatchRemembered?: boolean } = {}): Promise<string> {
     const p = await this.store.getPending(pendingId);
@@ -302,8 +344,9 @@ export class Connector {
     if (!(await this.active(p.principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
     const hash = flow.sha256(nonce);
     if (opts.mustMatchRemembered && p.nonceHash !== hash) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
-    if (!(await this.store.transitionPending(pendingId, ["created"], { status: "started", nonceHash: hash }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     const payload = this.openPending(p);
+    const sealed = opts.mustMatchRemembered ? this.sealer.seal("pending", this.pendingFields(p.principal, p.appId, p.id), JSON.stringify({ ...payload, confirmedWithoutSession: true })) : undefined;
+    if (!(await this.store.transitionPending(pendingId, ["created"], { status: "started", nonceHash: hash, ...(sealed ? { sealed } : {}) }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     return payload.authorizeUrl;
   }
 
@@ -347,7 +390,9 @@ export class Connector {
     };
 
     if (!browser.cookieNonce || flow.sha256(browser.cookieNonce) !== p.nonceHash) return done("browser_mismatch");
-    if (!browser.principal || !samePrincipal(browser.principal, p.principal)) return done("principal_mismatch");
+    // Someone signed in to the host must be the person; a browser with no session is accepted only
+    // for a sign-in the person confirmed on the start page in that same browser.
+    if (browser.principal ? !samePrincipal(browser.principal, p.principal) : payload.confirmedWithoutSession !== true) return done("principal_mismatch");
     if (!(await this.active(p.principal))) return done("account_inactive");
 
     const providerError = query.get("error");
@@ -363,15 +408,17 @@ export class Connector {
     let tokens: flow.Tokens;
     let info: OAuthClientInformationMixed;
     try {
-      info = await this.clientOf(payload.clientKey, payload.server.issuer);
+      info = (await this.loadClient(payload.clientKey, payload.server.issuer)).info;
       tokens = await flow.exchange(payload.server, info, code, payload.verifier, this.redirectUri, payload.resource, app.scopes, this.now(), withDeadline(this.strictFetch, 10_000));
     } catch (e) {
+      // The server did issue tokens, but we refuse them: they are revoked, not just dropped.
+      if (e instanceof flow.TokensRefused) await this.revokeIssued(p.principal, app, payload, e.tokens);
       return done(e instanceof ConnectorError && /^[a-z_]+$/.test(e.code) ? e.code : "exchange_failed");
     }
 
-    const grant: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.scope ? { scope: tokens.scope } : {}), server: payload.server, resource: payload.resource };
+    const grant: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.scope ? { scope: tokens.scope } : {}), server: payload.server, resource: payload.resource, clientId: info.client_id };
     const now = this.now();
-    await this.store.insertGrant({
+    const record = {
       principal: p.principal,
       appId: app.id,
       sealed: this.sealer.seal("grant", this.grantFields(p.principal, app), JSON.stringify(grant)),
@@ -381,8 +428,22 @@ export class Connector {
       writtenBy: p.id,
       createdAt: now,
       updatedAt: now,
-    });
-    await this.store.transitionPending(p.id, ["completing"], { status: "succeeded" });
+    };
+    // The sign-in is marked done first: if it was purged meanwhile (the account was deleted) that
+    // fails and nothing is stored. Only then is the grant written, replacing an older one by compare-and-set.
+    let stored = false;
+    if (await this.store.transitionPending(p.id, ["completing"], { status: "succeeded" })) {
+      try {
+        stored = await this.storeGrant(p.principal, app, record);
+      } catch {
+        stored = false;
+      }
+      if (!stored) await this.store.transitionPending(p.id, ["succeeded"], { status: "failed", outcome: "store_failed" });
+    }
+    if (!stored) {
+      await this.revokeIssued(p.principal, app, payload, tokens);
+      return done("store_failed");
+    }
     await this.audit.write({ type: "signin_completed", principal: p.principal, appId: app.id });
     if (this.hooks.onConnected) {
       try {
@@ -394,13 +455,57 @@ export class Connector {
     return done(null);
   }
 
-  private async clientOf(key: string, issuer: string): Promise<OAuthClientInformationMixed> {
-    const rec = await this.store.getClient(key);
+  /** The shared registration as stored, with the sealed value it came from (so a failure can mark exactly that one dead). */
+  private async loadClient(key: string, issuer: string): Promise<{ info: OAuthClientInformationMixed; sealed: string }> {
+    const { rec, info } = await this.readClient(key, issuer);
     if (!rec) throw new ConnectorError("client_missing", "Registration is missing.");
+    if (!info) throw new ConnectorError("client_dead", "Registration is no longer usable.");
+    return { info, sealed: rec.sealed };
+  }
+
+  /**
+   * Writes the grant: a new one when there is none, otherwise it replaces the existing one under
+   * that grant's lease by compare-and-set, and the old tokens are revoked. Nothing is overwritten
+   * blindly and no one else's lease is cleared. False when the sign-in was purged meanwhile.
+   */
+  private async storeGrant(principal: Principal, app: CatalogApp, record: Parameters<Store["insertGrant"]>[0]): Promise<boolean> {
+    const deadline = this.now() + LEASE_MS + 3_000;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (await this.store.insertGrant(record)) return true;
+      if (!(await this.store.getGrant(principal, app.id))) {
+        // No grant, yet the insert was refused: the sign-in no longer exists, or a grant came and went.
+        if ((await this.store.getPending(record.writtenBy))?.status !== "succeeded") return false;
+        continue;
+      }
+      const owner = randomUUID();
+      let leased = await this.store.acquireLease(principal, app.id, owner, this.now(), LEASE_MS);
+      while (!leased) {
+        if (!(await this.store.getGrant(principal, app.id))) break;
+        if (this.now() > deadline) return false;
+        await sleep(60);
+        leased = await this.store.acquireLease(principal, app.id, owner, this.now(), LEASE_MS);
+      }
+      if (!leased) continue;
+      const old = this.openGrant(principal, app, leased.sealed);
+      if (await this.store.casReplaceGrant(principal, app.id, { version: leased.version, owner }, record)) {
+        await this.audit.write({ type: "grant_replaced", principal, appId: app.id });
+        if (old) await this.revokeAll(principal, app, old, leased.clientKey);
+        return true;
+      }
+      await this.store.releaseLease(principal, app.id, owner);
+      if ((await this.store.getPending(record.writtenBy))?.status !== "succeeded") return false;
+    }
+    return false;
+  }
+
+  /** Revokes tokens the server issued that we won't keep. A refresh token we already hold is never revoked here. */
+  private async revokeIssued(principal: Principal, app: CatalogApp, base: { server: GrantPayload["server"]; resource: string; clientKey?: string }, tokens: flow.Tokens, clientKey?: string, keepRefresh?: string): Promise<void> {
+    const refreshToken = tokens.refreshToken && tokens.refreshToken !== keepRefresh ? tokens.refreshToken : undefined;
+    const payload: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(refreshToken ? { refreshToken } : {}), server: base.server, resource: base.resource };
     try {
-      return JSON.parse(this.sealer.open("client", this.clientFields(issuer, this.redirectUri), rec.sealed)) as OAuthClientInformationMixed;
+      await this.revokeAll(principal, app, payload, clientKey ?? base.clientKey!);
     } catch {
-      throw new ConnectorError("client_missing", "Registration is unreadable.");
+      /* best effort: the sign-in has already failed */
     }
   }
 
@@ -477,21 +582,36 @@ export class Connector {
         }
         let tokens: flow.Tokens;
         let server = current.server;
+        let usedClient: string | undefined;
+        // One deadline for the whole refresh, so it ends well inside the lease.
+        const deadlineSignal = AbortSignal.timeout(REFRESH_DEADLINE_MS);
         try {
-          const f = withDeadline(this.discoveryFetch, REFRESH_DEADLINE_MS);
-          const now = await discoverServer(app, { fetch: f, allowInsecureLocalhost: this.allowInsecureLocalhost });
-          if (drifted(current.server, now)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
-          server = now;
-          const info = await this.clientOf(leased.clientKey, current.server.issuer);
-          tokens = await flow.refresh(server, info, current.refreshToken, current.resource, app.scopes, this.now(), withDeadline(this.strictFetch, REFRESH_DEADLINE_MS));
+          const found = await discoverServer(app, { fetch: withSignal(this.discoveryFetch, deadlineSignal), allowInsecureLocalhost: this.allowInsecureLocalhost });
+          if (drifted(current.server, found)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
+          server = found;
+          const client = await this.loadClient(leased.clientKey, current.server.issuer);
+          usedClient = client.sealed;
+          // The shared registration was replaced since this grant was made: its refresh token belongs to the old one.
+          if (current.clientId && client.info.client_id !== current.clientId) throw new ConnectorError("client_replaced", "The app's registration was replaced.");
+          tokens = await flow.refresh(server, client.info, current.refreshToken, current.resource, app.scopes, this.now(), withSignal(this.strictFetch, deadlineSignal));
         } catch (e) {
+          if (e instanceof flow.TokensRefused) await this.revokeIssued(principal, app, { server, resource: current.resource }, e.tokens, leased.clientKey, current.refreshToken);
           const code = e instanceof ConnectorError ? e.code : "refresh_unavailable";
-          const permanent = code === "invalid_grant" || code === "server_drift" || code === "client_missing" || (e instanceof ConnectorError && !e.retryable && code !== "refresh_unavailable");
           await this.audit.write({ type: "refresh_failed", principal, appId, code });
-          if (permanent) {
+          // Only a real refusal ends a grant: the refresh token is dead, the server changed under it, or its client is gone for good.
+          if (code === "invalid_grant" || code === "server_drift" || code === "client_missing") {
             await this.dropGrant(principal, app, { owner, version: leased.version }, code);
             throw new AuthorizationRequiredError(appId);
           }
+          // The server no longer knows the shared registration (or it was replaced or is unreadable). The grant stays
+          // until a new sign-in replaces it, and everyone's next sign-in registers afresh. Only the people whose
+          // refresh tokens belonged to that registration are asked to sign in again.
+          if (code === "invalid_client" || code === "client_dead" || code === "client_replaced") {
+            if (code === "invalid_client" && usedClient) await this.markClientDead(leased.clientKey, current.server.issuer, usedClient).catch(() => undefined);
+            await this.store.releaseLease(principal, appId, owner);
+            throw new AuthorizationRequiredError(appId);
+          }
+          // Anything else (a network error, metadata that doesn't match, a refused scope) may pass: keep the grant and try later.
           await this.store.releaseLease(principal, appId, owner);
           throw new ConnectorError("refresh_unavailable", "Could not renew the sign-in just now.", true);
         }
@@ -501,7 +621,11 @@ export class Connector {
           expiresAt: tokens.expiresAt,
           ...(tokens.scope ? { scopes: tokens.scope.split(/\s+/).filter(Boolean) } : {}),
         });
-        if (!ok) continue; // the grant was replaced or deleted while we refreshed: start over from what is stored now
+        if (!ok) {
+          // The grant was replaced or deleted while we refreshed. What the server just issued is revoked, not dropped.
+          await this.revokeIssued(principal, app, { server, resource: current.resource }, tokens, leased.clientKey, current.refreshToken);
+          continue; // start over from what is stored now
+        }
         await this.audit.write({ type: "refresh", principal, appId });
         return { token: tokens.accessToken, ...(tokens.expiresAt !== null ? { expiresAt: tokens.expiresAt } : {}) };
       } catch (e) {
@@ -548,7 +672,7 @@ export class Connector {
 
   private async tryRevoke(item: { endpoint: string; issuer: string; clientKey: string; refreshToken?: string; accessToken: string }): Promise<boolean> {
     try {
-      const client = await this.clientOf(item.clientKey, item.issuer);
+      const client = (await this.loadClient(item.clientKey, item.issuer)).info;
       const f = withDeadline(this.strictFetch, 5_000);
       let ok = true;
       if (item.refreshToken) ok = (await flow.revoke(item.endpoint, client, item.refreshToken, "refresh_token", f)) && ok;
@@ -615,6 +739,8 @@ export class Connector {
   /** Account deletion: every grant is deleted and revoked, pending sign-ins are purged. Audit rows stay until retention. */
   async deleteAllForPrincipal(principal: Principal): Promise<void> {
     assertPrincipal(principal);
+    // Pending sign-ins go first: one that finishes after this can no longer store a grant.
+    await this.store.deletePendingFor(principal);
     for (const g of await this.store.listGrants(principal)) {
       if (this.catalog.some((a) => a.id === g.appId)) await this.disconnect(principal, g.appId);
       else {
@@ -622,15 +748,14 @@ export class Connector {
         if (await this.store.acquireLease(principal, g.appId, owner, this.now(), LEASE_MS)) await this.store.casDeleteGrant(principal, g.appId, { owner });
       }
     }
-    await this.store.deletePendingFor(principal);
     await this.audit.write({ type: "account_deleted", principal });
   }
 
   // ---- maintenance ----
-  /** Removes expired pending sign-ins and audit rows past retention. */
-  async purge(): Promise<{ pending: number; audit: number }> {
+  /** Removes expired pending sign-ins, finished rate-limit windows and audit rows past retention. */
+  async purge(): Promise<{ pending: number; audit: number; counters: number }> {
     const now = this.now();
-    return { pending: await this.store.purgeExpiredPending(now), audit: await this.store.purgeAudit(now - this.retentionDays * 86_400_000) };
+    return { pending: await this.store.purgeExpiredPending(now), counters: await this.store.purgeCounters(now), audit: await this.store.purgeAudit(now - this.retentionDays * 86_400_000) };
   }
 
   /** Re-seals everything under the current key, so an old key can be retired from the ring. */

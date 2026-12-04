@@ -11,6 +11,7 @@ export type AuditType =
   | "refresh"
   | "refresh_failed"
   | "grant_expired"
+  | "grant_replaced"
   | "revoke"
   | "revoke_failed"
   | "delete"
