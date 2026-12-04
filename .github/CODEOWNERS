@@ -1,0 +1,6 @@
+# Changing which apps exist, or what we trust about them, needs a review from an owner.
+/src/catalog/apps/ @N-45div
+/src/catalog/schema.ts @N-45div
+/src/net/ @N-45div
+/src/crypto/ @N-45div
+/src/policy/ @N-45div

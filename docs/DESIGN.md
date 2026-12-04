@@ -1,0 +1,273 @@
+# sochen-connector: design (v0.1)
+
+**Promise.** Any agent can sign people into their apps and act for them safely, using open code you run yourself.
+
+v0.1 is the core library, an eve adapter, a Postgres store, a five-app catalog and a catalog health check. Gateway mode, a plain SDK, apps without MCP and a hosted version come later (see "Not in v0.1").
+
+## 1. What it does
+
+1. **Catalog.** A curated list of remote MCP servers. Each entry carries a risk level and a short description the agent sees.
+2. **Sign-in.** OAuth 2.1 against each server's own authorization server, with no broker in between:
+   - PKCE S256;
+   - dynamic client registration (RFC 7591), or a client ID metadata document where the server supports one;
+   - resource indicators (RFC 8707).
+
+   Tokens are sealed and kept in the host's database.
+3. **Policy.** Each tool call gets an approval decision from the app's risk level plus host hooks (frozen accounts, scoped sub-agents and so on).
+4. **Audit.** An append-only record of every sign-in, refresh, revoke, delete and acting call. It never holds tokens or tool arguments.
+5. **eve adapter.** One `defineDynamic` connection set. The agent sees every catalog app; using one the person hasn't signed into starts eve's in-chat sign-in, and the turn resumes after it.
+
+## 2. Package layout
+
+```
+src/
+  catalog/        schema (zod), loader, apps/*.ts (one file per app)
+  crypto/         sealing with a versioned key ring
+  net/            safe fetch (public addresses only, every hop)
+  oauth/          discovery, registration, authorize URL, code exchange, refresh, revoke
+  policy/         risk to approval decision, host hooks
+  store/          Store interface, MemoryStore, PostgresStore + migrations/
+  audit/          event types, writer
+  connector.ts    createConnector({...}): the core object the adapters use
+  eve/            eve adapter (subpath export "sochen-connector/eve")
+  http/           callback handler (framework-free: Request -> Response)
+scripts/catalog-check.ts   probes every catalog server, writes a report
+```
+
+- ESM, TypeScript strict, Node >= 22.
+- `eve` is an optional peer dependency, imported only from `src/eve/`.
+- Runtime dependencies are kept minimal: `zod`, `@modelcontextprotocol/sdk` (its OAuth client helpers), `postgres`.
+
+## 3. Catalog
+
+`src/catalog/apps/<id>.ts` exports one entry:
+
+```ts
+{
+  id: "notion",                       // [a-z0-9-], unique, also the eve connection name
+  name: "Notion",
+  url: "https://mcp.notion.com/mcp",  // https only
+  description: "Notion: search, read and edit pages and databases.",
+  risk: "act",                         // "read" | "act" | "money" | "message"
+  tools?: { [toolName]: "read" | "act" | "money" | "message" },  // per-tool overrides
+  scopes?: string[],                   // only when the server lists them
+  icon?: string,                       // https URL
+  homepage: "https://www.notion.so",
+}
+```
+
+The loader validates every entry, rejects duplicates and freezes the result.
+
+v0.1 apps, all verified on 4 Dec 2026 to advertise self-registration:
+
+| App | Server | Risk |
+|---|---|---|
+| notion | https://mcp.notion.com/mcp | act |
+| todoist | https://ai.todoist.net/mcp | act |
+| ticktick | the URL from `eve registry view connection/ticktick` | act |
+| airtable | the URL from `eve registry view connection/airtable` | act |
+| zomato | https://mcp-server.zomato.com/mcp | money (ordering) |
+
+## 4. Policy
+
+`decide({ principal, app, toolName, effective risk }) -> "allow" | "ask" | "deny"`:
+
+- **Effective risk:** `app.tools[toolName]`, else `app.risk`. Tool annotations from the server (such as `readOnlyHint`) can only raise risk, never lower it, because a server can lie.
+- **Defaults:**
+  - read: allow;
+  - act: ask;
+  - money and message: ask on every call. These never become "ask once" or "allow", whatever the host passes.
+- **Host hook:** `hooks.decide?(input)` can make a decision stricter. If a hook returns something looser than the floor for money or message, the floor wins.
+- **Mapping to eve:** "allow" becomes `"not-applicable"`, "ask" becomes `"user-approval"`, and "deny" throws. Check eve's docs (`node_modules/eve/docs/tools`, human-in-the-loop) for the exact return values and for how a denial is expressed.
+- **eve's approval gotcha:** eve compiles `approval: someName` into a call. The adapter must pass a function, never an object referenced by name.
+
+## 5. Sign-in flow with eve
+
+eve creates a new callback URL (`hookUrl`) for every sign-in attempt, so it can't be registered as an exact redirect URI. The connector owns one fixed redirect URI, `${baseUrl}${callbackPath}` (default `/api/connector/callback`), registered per (server, redirect URI) client.
+
+- **`getToken({ principal })`:**
+  1. Load the grant for (principal.id, appId).
+  2. If there is none, throw `ConnectionAuthorizationRequiredError(appId)`.
+  3. If it is near expiry, refresh it inside a per-grant lock (single flight), handling rotated refresh tokens.
+  4. If the refresh fails with invalid_grant, delete the grant, audit it, and throw `ConnectionAuthorizationRequiredError`.
+- **`startAuthorization({ callbackUrl, principal })`:**
+  1. Discover the server's metadata through the safe fetch.
+  2. Get or register the client.
+  3. Create a pending record with a random 32-byte `state`. It holds the PKCE verifier, principal id, appId, the authorization server's issuer, eve's `callbackUrl` and a 15-minute expiry.
+  4. Return `{ challenge: { url, displayName: app.name }, resume: { pendingId } }`.
+  5. `callbackUrl` must have the host's own origin (`baseUrl`); anything else is rejected, so the callback can't become an open redirect.
+- **Callback handler** (`http/callback.ts`, mounted by the host at the fixed path):
+  1. Look up the pending record by `state` and consume it (single use; expired means fail).
+  2. If the authorization server supports RFC 9207, check `iss`.
+  3. Exchange the code using the stored verifier and the fixed redirect URI.
+  4. Seal the tokens and store the grant, keyed by the pending record's principal.
+  5. Audit `signin_completed`.
+  6. Redirect (303) to eve's stored `callbackUrl` with only `?connector=<pendingId>`. The code never reaches eve.
+  7. Map a provider error (such as `access_denied`) to the same redirect with `?connector_error=<code>`.
+- **`completeAuthorization({ resume, callback, principal })`:**
+  - Check that `callback.params.connector === resume.pendingId`.
+  - Check that the grant now exists for `principal.id` and was written by that pending record.
+  - Return the token.
+  - On `connector_error`, throw `ConnectionAuthorizationFailedError(appId, { reason, retryable: reason !== "access_denied" })`.
+- **Verify in eve's source** (`dist/src/runtime/connections/scoped-authorization.js` and `#harness/authorization`) that the hook accepts a GET redirect and exposes the query as `callback.params`. If it doesn't, adjust and write down what you found.
+
+## 6. Security requirements (non-negotiable)
+
+1. **Sealing.**
+   - AES-256-GCM with a random 96-bit IV and a versioned key ring: `{ current: id, keys: { id: base64 32 bytes } }`.
+   - AAD is `sochen-connector/v1|<kind>|<principalId>|<appId>`, so a sealed blob can't be moved between users or apps.
+   - Old key ids still open; new seals use the current key.
+   - Fail closed on a missing key.
+2. **Safe fetch.** It is used for discovery, registration, token, revoke and MCP traffic.
+   - https only, in production.
+   - Resolve DNS and refuse loopback, private, link-local, CGNAT, multicast, unspecified, IPv4-mapped IPv6 private, and metadata (169.254.169.254, fd00:ec2::254) addresses.
+   - Pin the connection to the checked address (no DNS rebinding).
+   - Re-check every redirect hop, with at most 5 redirects.
+   - Time-out and response-size caps.
+   - Sochen's `lib/connections.ts` (`publicFetch`, `assertSafeUrl`) has a version to learn from.
+3. **OAuth hygiene.**
+   - PKCE S256 only; state is single use and expires after 15 minutes, and is bound to the principal.
+   - Exact redirect URI; send `resource` (RFC 8707).
+   - Refuse metadata whose endpoints aren't https.
+   - Never log tokens, codes, verifiers or client secrets.
+   - Compare secrets in constant time.
+4. **Revoke.** On disconnect or account deletion:
+   - call the server's revocation endpoint (RFC 7009) if it has one, with best effort and a short time-out;
+   - then delete the grant and any client registration that only this user used;
+   - then audit.
+
+   `deleteAllForPrincipal(principalId)` exists for account deletion.
+5. **Isolation.** Every store read and write is keyed by principal id. No API returns another principal's data, and there is a test that proves it.
+6. **Approval floor.** Money and message stay "ask" every time (see section 4).
+7. **No secrets in errors** shown to the model or the person.
+
+## 7. Store
+
+The interface covers:
+- clients;
+- pending sign-ins, with a TTL;
+- grants, with sealed tokens, expiry and scopes;
+- audit (append only);
+- the per-grant refresh lock.
+
+`MemoryStore` is for tests and local work. `PostgresStore` uses `postgres` with SQL migrations in `migrations/`; tables are prefixed `connector_`. The per-grant lock is `pg_advisory_xact_lock` on a hash of (principalId, appId).
+
+## 8. Tests
+
+Keep tests focused on invariants, not bloat. They must cover:
+- sealing round trip, tamper detection, wrong-AAD failure and old-key opening;
+- the safe fetch refusing private, metadata and redirect-to-private addresses;
+- state being single use, expiring and bound to its principal;
+- the callback refusing a foreign `callbackUrl` origin;
+- principal isolation in both stores (Postgres through PGlite or a local Postgres, if either is available; otherwise say so);
+- policy floors for money and message, including a hostile host hook and a lying `readOnlyHint`;
+- a full sign-in against a local mock authorization server and MCP server: discovery, registration, PKCE, exchange, refresh with rotation, revoke.
+
+## 9. Catalog health check
+
+`npm run catalog:check` probes each catalog URL for:
+- protected-resource metadata;
+- authorization server metadata;
+- self-registration support (registration endpoint or client ID metadata documents);
+- https endpoints.
+
+It writes `catalog-report.json` and exits non-zero on a regression. CI runs it nightly, not on every push.
+
+## 11. Security amendments (advisor design review, 4 Dec): these override earlier sections
+
+Verified in eve's source (`dist/src/execution/connections/callback-route.js`): the connection callback accepts GET and exposes the query as `callback.params`. It isn't authenticated beyond its URL token, so whoever reaches a pending hookUrl decides the params it resumes with.
+
+- **A1. Whoever is in the browser must match the pending sign-in (critical).**
+  - `challenge.url` is the connector's own `${baseUrl}${startPath}?p=<pendingId>` (default `/api/connector/start`), never the authorization server's URL.
+  - `/start` and the callback both call a **mandatory** host hook, `resolvePrincipal(request) -> Principal | null`. If it returns a principal that isn't the pending one, reject. If it returns null (a channel with no browser session), `/start` shows an interstitial built from the hook `describePrincipal(principal)` ("You're connecting Notion to <account>"), with an explicit Continue (a POST, CSRF-safe).
+  - `/start` is single use and sets a `__Host-` cookie holding a random nonce bound to the pending record. The callback requires that nonce.
+  - `/start` and the interstitial carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`.
+  - Each new connection fires the host hook `onConnected` so the host can notify the person.
+- **A2. Mix-up and metadata trust (critical).**
+  - Each catalog entry pins an `issuer`.
+  - Discovery requires the RFC 8414 `issuer` to equal the pinned issuer, and the protected-resource `resource` to equal the catalog URL.
+  - The authorization, token, registration and revocation endpoints must share the issuer's origin unless the catalog lists them.
+  - When the server advertises `authorization_response_iss_parameter_supported`, `iss` is required and must match.
+  - The validated endpoints and issuer are stored with the grant. Any drift means re-consent.
+- **A3. Principal key (high).** A principal is (issuer, id). Store keys, locks and AAD all use both. App principals are rejected.
+- **A4. Don't trust hook params (high).**
+  - The outcome (success, or a reason code) lives in the pending record, written by the callback.
+  - `completeAuthorization` reads only `connector=<pendingId>` from the params, as a lookup hint, and trusts the stored outcome, its principal and its expiry.
+  - `pendingId` is distinct from `state`, and `state` is stored hashed.
+- **A5. Catalog pinning (high).**
+  - Catalog URLs are literal strings, never looked up at build time.
+  - The resource URL and issuer are bound into the grant and the AAD, so a changed URL can't receive old tokens.
+  - Add CODEOWNERS for `src/catalog/apps/`.
+  - `catalog:check` fails on issuer or endpoint-origin drift.
+  - End users and the model can never add catalog apps.
+- **A6. Redirects (high).** Use `redirect: "error"` for every request that carries credentials or bodies (token, registration, revoke, MCP). Only GET discovery may follow up to 5 hops, each re-checked.
+- **A7. Refresh (high).**
+  - No database transaction is held across HTTP. Use a lease column (lease owner plus expiry, about 15 seconds) or an equivalent with a hard time-out.
+  - Updates are compare-and-set on a `version` column, never upserts. Delete takes the same lease, and the `invalid_grant` delete is compare-and-set too.
+  - Implement eve's `evict`.
+- **A8. Approval (high).**
+  - Only tools listed in the catalog with risk "read" are auto-allowed. Unknown tools are at least "act".
+  - `destructiveHint` and `openWorldHint` can raise risk.
+  - The catalog may pin a hash of each listed tool's name, description and input schema; a mismatch counts the tool as unknown.
+  - "act" asks on every call, unless the host opts into once-per-session.
+  - A hook that errors or times out means deny.
+  - Uncertain: how eve binds a recorded approval to arguments across the sign-in pause. Investigate and write it down.
+- **A9. Rate limits (high, now in v0.1).**
+  - Per-principal caps on pending sign-ins and registrations, plus a global cap. Registration is serialized per issuer.
+  - Defaults are configurable, and counters live in the store.
+- **A10. Sealing (medium).**
+  - Derive a per-record key with HKDF-SHA256 from the key-ring key, with a random salt stored with the record. This avoids the IV-reuse limit at scale.
+  - The AAD is length-prefixed fields plus the key id.
+  - Separate kinds for grant, pending (verifier) and client (secret). Client records use a server-scoped AAD, not a principal.
+  - Provide `reseal()` for rotation and key retirement.
+- **A11. SSRF list (medium).**
+  - Block 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 224/4, 240/4 and 255.255.255.255.
+  - IPv6: block ::, ::1, fc00::/7, fe80::/10, fec0::/10, ff00::/8, ::ffff:0:0/96 (judged by the mapped v4 address), 64:ff9b::/96, 2002::/16 and fd00:ec2::254.
+  - **Every** resolved address must be public.
+  - Reject userinfo in URLs, and ignore proxy environment variables.
+  - `allowInsecureLocalhost` is an explicit option, defaulting to false, and is used only by tests.
+  - Cap streaming bodies.
+- **A12. Revoke and delete (medium).**
+  - Delete locally first, then best-effort revoke of the refresh and access tokens, with retries queued.
+  - `deleteAllForPrincipal` also purges pending records.
+  - `getToken` and the callback re-check the host hook `isActive(principal)`, which covers frozen or deleted accounts.
+  - Shared client registrations are never deleted per user.
+- **A13. Audit (medium).**
+  - Record the event type, app, tool, risk, decision and time.
+  - Never record tokens, arguments, query strings or raw server error text; use sanitized reason codes only.
+  - Make retention configurable, with a purge function.
+  - Pseudonymised audit (a per-user key destroyed on deletion) is planned for v0.2.
+- **A14. Callback hygiene (medium).**
+  - An unknown or expired `state` gets a static error page and never a redirect.
+  - Validate eve's `callbackUrl` by parsed origin plus eve's connection-callback path prefix.
+  - Never reflect `error_description`.
+  - Use the same no-store and no-referrer headers as `/start`.
+- **A15. Low.**
+  - Icons are bundled or allow-listed.
+  - Server tool descriptions are capped and stripped of control characters.
+  - Check the granted `scope` against the requested scopes.
+
+## 10. Not in v0.1
+
+- Gateway mode: one MCP address in front of every signed-in app.
+- A plain SDK for other frameworks.
+- Apps without MCP (OpenAPI with provider presets).
+- Rate limits: the hook interface exists, but there is no implementation yet.
+- A hosted version.
+
+## 12. Verified against eve (0.63.0) and implementation notes
+
+**The callback.** In `dist/src/eve-channel/index.js`, `GET` and `POST` both route `/eve/v1/connections/:name/callback/:attemptId/:token` to `handleConnectionCallbackRequest` (`dist/src/execution/connections/callback-route.js`). It copies every query-string parameter (and, for non-GET, form-body parameters) into `{ params, method, body? }` and resumes the parked turn with it, then answers with eve's "Authorization complete" page. So a GET redirect works, and `completeAuthorization` sees the query as `callback.params`. The only authentication on that route is the URL's token: anyone who learns a pending hookUrl chooses the params. The adapter therefore reads only `params.connector` as a lookup hint and trusts the outcome the connector stored (A4). `harness/authorization.js` builds `hookUrl` from eve's callback base URL plus that route; the adapter requires its origin to equal `baseUrl` and its path to start with `/eve/v1/connections/`.
+
+**Approvals.** A function policy may return `"not-applicable"`, `"user-approval"`, `"approved"`, `"denied"` or `{ type, reason }`. Denial is a return value, not a throw, so the adapter returns `{ type: "denied", reason }`. eve records approved tool *names* in session state (`eve.runtime.hitl.approvedTools`) and hands them to policies as `approvedTools`; the approval itself is tied to the approval request id of that one tool call (callId and input), which survives the sign-in park. Nothing binds a recorded name to arguments, so the optional `actApproval: "once"` (act only, never money or message) approves a tool name for the session regardless of arguments. The default asks every call.
+
+**eve's `evict`.** eve calls `evict` when a server rejects a bearer. The adapter marks the access token expired so the next `getToken` refreshes, or asks for sign-in again when there is no refresh token. `expiresAt` in a token result is milliseconds since the epoch.
+
+**Where the implementation differs from earlier sections of this document.**
+- Section 4 says "deny throws"; it is a returned `{ type: "denied" }` (see above).
+- Section 4's hook sentence is built as: a hook can only make a decision stricter, for every risk. Relaxing "act" is only possible through the adapter's explicit `actApproval: "once"`.
+- Section 5 step 7's `?connector_error=` is not sent (A4: the stored outcome is the only source).
+- Section 7's `pg_advisory_xact_lock` is replaced by the lease and version compare-and-set of A7.
+- A catalog entry gained an optional `resource` (Airtable and TickTick advertise a resource that differs from the MCP URL) and `endpointOrigins` (TickTick's token endpoint is on `api.ticktick.com`, its issuer on `ticktick.com`).
+- Catalog tool entries may be `risk` or `{ risk, sha256 }`. eve's approval context has no tool definition, so under eve a pinned fingerprint can't be verified and such a tool counts as unlisted ("act"); hosts that have the definition pass `fingerprint` to `decide`.
+- No catalog tool overrides ship in 0.1: until tool names are verified, every tool of every app asks.

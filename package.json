@@ -1,0 +1,44 @@
+{
+  "name": "sochen-connector",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Sign people into their apps and act for them safely: a curated catalog of remote MCP servers, OAuth 2.1 sign-in, an approval policy and an audit log, with an eve adapter.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./eve": { "types": "./dist/eve/index.d.ts", "import": "./dist/eve/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "migrations", "README.md", "LICENSE", "SECURITY.md"],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "catalog:check": "tsx scripts/catalog-check.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "postgres": "3.4.9",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "eve": ">=0.63.0 <0.64.0"
+  },
+  "peerDependenciesMeta": {
+    "eve": { "optional": true }
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
+    "@electric-sql/pglite-socket": "0.3.1",
+    "@types/node": "24.x",
+    "eve": "0.63.0",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}

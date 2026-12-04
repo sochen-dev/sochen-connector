@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+catalog-report.json
+*.log
+.env
+.env.*
