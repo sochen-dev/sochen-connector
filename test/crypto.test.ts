@@ -24,6 +24,17 @@ describe("sealing", () => {
     }
   });
 
+  it("refuses a blob whose tag, IV or salt has the wrong length", () => {
+    const s = createSealer(ring);
+    const parts = s.seal("grant", ctx, "secret-token").split(".");
+    expect(s.open("grant", ctx, parts.join("."))).toBe("secret-token");
+    for (const [i, len] of [[4, 4], [3, 8], [2, 8]] as const) {
+      const t = [...parts];
+      t[i] = Buffer.from(Buffer.from(parts[i]!, "base64url").subarray(0, len)).toString("base64url");
+      expect(() => s.open("grant", ctx, t.join("."))).toThrow();
+    }
+  });
+
   it("fails when the context (person, app, URL, issuer) or the kind differs", () => {
     const s = createSealer(ring);
     const blob = s.seal("grant", ctx, "x");

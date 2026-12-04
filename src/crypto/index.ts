@@ -12,6 +12,9 @@ export interface KeyRingInput {
 
 const VERSION = "v1";
 const AAD_PREFIX = "sochen-connector/v1";
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
 const KEY_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
 export interface Sealer {
@@ -61,10 +64,15 @@ export function createSealer(input: KeyRingInput): Sealer {
     const [, keyId, salt, iv, tag, body] = parts as [string, string, string, string, string, string];
     const ikm = keys.get(keyId);
     if (!ikm) throw new ConnectorError("unreadable", "Unreadable sealed value.");
+    const saltBytes = Buffer.from(salt, "base64url");
+    const ivBytes = Buffer.from(iv, "base64url");
+    const tagBytes = Buffer.from(tag, "base64url");
+    // Exact lengths only: a shortened tag would be accepted by GCM and weaken the check.
+    if (saltBytes.length !== SALT_BYTES || ivBytes.length !== IV_BYTES || tagBytes.length !== TAG_BYTES) throw new ConnectorError("unreadable", "Unreadable sealed value.");
     try {
-      const decipher = createDecipheriv("aes-256-gcm", recordKey(ikm, Buffer.from(salt, "base64url")), Buffer.from(iv, "base64url"));
+      const decipher = createDecipheriv("aes-256-gcm", recordKey(ikm, saltBytes), ivBytes, { authTagLength: TAG_BYTES });
       decipher.setAAD(aad(kind, fields, keyId));
-      decipher.setAuthTag(Buffer.from(tag, "base64url"));
+      decipher.setAuthTag(tagBytes);
       return Buffer.concat([decipher.update(Buffer.from(body, "base64url")), decipher.final()]).toString("utf8");
     } catch {
       throw new ConnectorError("unreadable", "Unreadable sealed value.");
@@ -73,9 +81,9 @@ export function createSealer(input: KeyRingInput): Sealer {
 
   const seal = (kind: SealKind, fields: readonly string[], plaintext: string): string => {
     const ikm = keys.get(currentId)!;
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", recordKey(ikm, salt), iv);
+    const salt = randomBytes(SALT_BYTES);
+    const iv = randomBytes(IV_BYTES);
+    const cipher = createCipheriv("aes-256-gcm", recordKey(ikm, salt), iv, { authTagLength: TAG_BYTES });
     cipher.setAAD(aad(kind, fields, currentId));
     const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     return [VERSION, currentId, salt.toString("base64url"), iv.toString("base64url"), cipher.getAuthTag().toString("base64url"), body.toString("base64url")].join(".");

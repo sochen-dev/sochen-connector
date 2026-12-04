@@ -39,10 +39,11 @@ function prefix(bytes: Uint8Array, base: Uint8Array, bits: number): boolean {
 const v4Blocked: readonly [string, number][] = [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
   ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
-  ["224.0.0.0", 4], ["240.0.0.0", 4], ["255.255.255.255", 32],
+  ["192.88.99.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4], ["255.255.255.255", 32],
 ];
+/** Inside 2000::/3 (the only IPv6 space that is public), these stay refused. */
 const v6Blocked: readonly [string, number][] = [
-  ["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8], ["2002::", 16], ["fd00:ec2::254", 128],
+  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20], ["fd00:ec2::254", 128],
 ];
 
 function blockedV4(b: Uint8Array): boolean {
@@ -54,8 +55,11 @@ export function isBlockedAddress(address: string): boolean {
   const bytes = parseIp(address);
   if (!bytes) return true;
   if (bytes.length === 4) return blockedV4(bytes);
-  // ::ffff:0:0/96 (mapped) and 64:ff9b::/96 (NAT64) are judged by the IPv4 address inside.
-  if (prefix(bytes, parseIp("::ffff:0:0")!, 96) || prefix(bytes, parseIp("64:ff9b::")!, 96)) return blockedV4(bytes.slice(12));
+  // ::ffff:0:0/96 (mapped) is judged by the IPv4 address inside.
+  if (prefix(bytes, parseIp("::ffff:0:0")!, 96)) return blockedV4(bytes.slice(12));
+  // Everything else must be in 2000::/3 and outside the refused ranges: ::, ::1, ::127.0.0.1,
+  // 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10, ff00::/8 and the rest are not.
+  if (!prefix(bytes, parseIp("2000::")!, 3)) return true;
   return v6Blocked.some(([base, bits]) => prefix(bytes, parseIp(base)!, bits));
 }
 
