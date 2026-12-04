@@ -6,9 +6,10 @@
  *   npm run catalog:check
  */
 import { writeFile } from "node:fs/promises";
+import { connect } from "node:tls";
 import { builtinCatalog } from "../src/catalog/index.js";
 import { ConnectorError } from "../src/types.js";
-import { createSafeFetch } from "../src/net/safe-fetch.js";
+import { checkUrl, createSafeFetch, HYBRID_GROUP, postQuantumTlsSupported } from "../src/net/safe-fetch.js";
 import { discoverServer } from "../src/oauth/discovery.js";
 
 interface Row {
@@ -31,6 +32,31 @@ interface Row {
     tokenEndpoint: string;
     registrationEndpoint?: string;
   };
+  /**
+   * true when both the MCP host and the token-endpoint host completed a TLS handshake offering only
+   * X25519MLKEM768; false when either did not (including when the server was unreachable). Set only when discovery succeeded.
+   */
+  postQuantumTls?: boolean;
+  postQuantumTlsHosts?: { mcp: boolean; tokenEndpoint: boolean };
+}
+
+/** Offers only the hybrid group. A completed handshake means the server supports it; any failure is recorded as false, not as an error. */
+async function supportsHybrid(rawUrl: string): Promise<boolean> {
+  try {
+    const { url, addresses } = await checkUrl(rawUrl);
+    return await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: addresses[0]!, port: Number(url.port || 443), servername: url.hostname, ecdhCurve: HYBRID_GROUP, minVersion: "TLSv1.3", timeout: 8_000 });
+      const end = (v: boolean) => {
+        socket.destroy();
+        resolve(v);
+      };
+      socket.once("secureConnect", () => end(true));
+      socket.once("error", () => end(false));
+      socket.once("timeout", () => end(false));
+    });
+  } catch {
+    return false;
+  }
 }
 
 const fetchFn = createSafeFetch({ followRedirects: true, timeoutMs: 15_000 });
@@ -60,6 +86,9 @@ async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
         tokenEndpoint: s.tokenEndpoint,
         ...(s.registrationEndpoint ? { registrationEndpoint: s.registrationEndpoint } : {}),
       };
+      const [mcp, tokenEndpoint] = await Promise.all([supportsHybrid(app.url), supportsHybrid(s.tokenEndpoint)]);
+      row.postQuantumTlsHosts = { mcp, tokenEndpoint };
+      row.postQuantumTls = mcp && tokenEndpoint;
       return row;
     } catch (e) {
       last = e instanceof ConnectorError ? e.code : "error";
@@ -72,6 +101,8 @@ async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
   return row;
 }
 
+if (!postQuantumTlsSupported()) console.log("note: this runtime cannot offer X25519MLKEM768, so every postQuantumTls value below is false.");
+if (process.env.HTTPS_PROXY || process.env.https_proxy) console.log("note: HTTPS_PROXY is set. If the network intercepts TLS (a proxy or gateway that re-signs certificates), the postQuantumTls probe measures that middlebox, not the server; run it from a network without one.");
 const rows: Row[] = [];
 for (const app of builtinCatalog) rows.push(await probe(app));
 const failed = rows.filter((r) => !r.ok);
@@ -80,7 +111,7 @@ await writeFile("catalog-report.json", `${JSON.stringify(report, null, 2)}\n`);
 
 for (const r of rows) {
   const d = r.details;
-  console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id.padEnd(9)} ${r.ok ? `registration=${d!.selfRegistration} iss=${d!.issParameter} revoke=${d!.revocationEndpoint}` : `failure=${r.failure}`}`);
+  console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id.padEnd(9)} ${r.ok ? `registration=${d!.selfRegistration} iss=${d!.issParameter} revoke=${d!.revocationEndpoint} postQuantumTls=${r.postQuantumTls}` : `failure=${r.failure}`}`);
 }
 console.log(`${report.summary.ok}/${report.summary.apps} apps ok`);
 process.exit(failed.length > 0 ? 1 : 0);

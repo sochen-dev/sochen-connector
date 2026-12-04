@@ -335,6 +335,7 @@ describe("discovery cache and breaker", () => {
     expect(discoveryHits).toBe(hits);
     expect(ev.seen).toContainEqual({ type: "breaker", issuer: down.issuer, state: "open" });
     expect((await env.connector.health()).openBreakers).toEqual([down.issuer]);
+    expect((await env.connector.health()).postQuantumTls).toBe(true);
     await begin("up"); // another app is not affected
     // After the cooldown one call is let through; it finds the provider back, and the breaker closes.
     broken = false;

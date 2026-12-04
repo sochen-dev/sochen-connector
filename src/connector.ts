@@ -4,7 +4,7 @@ import { AuditWriter, type AuditEvent } from "./audit/index.js";
 import { builtinCatalog, loadCatalog } from "./catalog/index.js";
 import type { CatalogApp, CatalogAppInput } from "./catalog/schema.js";
 import { createSealer, type KeyRingInput, type Sealer } from "./crypto/index.js";
-import { createSafeFetch } from "./net/safe-fetch.js";
+import { createSafeFetch, postQuantumTlsSupported } from "./net/safe-fetch.js";
 import { drifted, resourceOf } from "./oauth/discovery.js";
 import * as flow from "./oauth/flow.js";
 import { DiscoveryGuard } from "./oauth/guard.js";
@@ -44,6 +44,8 @@ export interface ConnectorConfig {
   /** Default "/api/connector/start". */
   readonly startPath?: string;
   readonly keys: KeyRingInput;
+  /** Throw at construction when this runtime cannot offer hybrid post-quantum TLS on outgoing requests. Default false: fall back to classical TLS. */
+  readonly requirePostQuantumTls?: boolean;
   readonly store: Store;
   readonly catalog?: readonly CatalogApp[] | readonly CatalogAppInput[];
   readonly hooks?: ConnectorHooks;
@@ -79,6 +81,8 @@ export interface Health {
   readonly ok: boolean;
   readonly store: { readonly reachable: boolean; readonly latencyMs?: number };
   readonly keyRing: { readonly ok: boolean; readonly currentKeyId: string; readonly keyIds: readonly string[] };
+  /** This runtime can offer hybrid post-quantum TLS (X25519MLKEM768). Whether a given server accepts it is not known here. */
+  readonly postQuantumTls: boolean;
   /** Absent when the store could not be reached. */
   readonly revocations?: { readonly queued: number; readonly oldestAgeMs: number | null };
   /** Sealed records still under a key other than the current one. When all four are zero, an old key can be dropped. */
@@ -205,7 +209,7 @@ export class Connector {
     };
     this.identity = { name: "Sochen", ...config.client };
     this.retentionDays = config.auditRetentionDays ?? 365;
-    const opts = { allowInsecureLocalhost: this.allowInsecureLocalhost };
+    const opts = { allowInsecureLocalhost: this.allowInsecureLocalhost, requirePostQuantumTls: config.requirePostQuantumTls === true };
     this.discoveryFetch = createSafeFetch({ ...opts, followRedirects: true });
     this.strictFetch = createSafeFetch({ ...opts, followRedirects: false });
     this.guard = new DiscoveryGuard({ ...opts, now: this.now, emit: (e) => this.emit(e), ...config.discovery });
@@ -1088,6 +1092,7 @@ export class Connector {
   /** For a readiness probe and for checking that an old key can be retired. Never throws. */
   async health(): Promise<Health> {
     const keyRing = { ok: this.keyRingWorks(), currentKeyId: this.sealer.currentKeyId, keyIds: this.sealer.keyIds };
+    const postQuantumTls = postQuantumTlsSupported();
     const started = performance.now();
     try {
       const stats = await withTimeout(this.store.stats(this.sealer.currentKeyId), 3_000);
@@ -1095,13 +1100,14 @@ export class Connector {
         ok: keyRing.ok,
         store: { reachable: true, latencyMs: Math.round(performance.now() - started) },
         keyRing,
+        postQuantumTls,
         revocations: { queued: stats.revocationsQueued, oldestAgeMs: stats.oldestRevocationAt === null ? null : Math.max(0, this.now() - stats.oldestRevocationAt) },
         underOtherKey: stats.underOtherKey,
         openBreakers: this.guard.openIssuers(),
       };
     } catch (e) {
       this.reportStoreError("health", e);
-      return { ok: false, store: { reachable: false }, keyRing, openBreakers: this.guard.openIssuers() };
+      return { ok: false, store: { reachable: false }, keyRing, postQuantumTls, openBreakers: this.guard.openIssuers() };
     }
   }
 

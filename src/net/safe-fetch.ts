@@ -2,6 +2,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { createSecureContext } from "node:tls";
 import { ConnectorError } from "../types.js";
 import { isBlockedAddress, isLoopback } from "./address.js";
 
@@ -18,8 +19,44 @@ export interface SafeFetchOptions {
   /** How long one address gets to complete its connection (TLS included) before the next address is tried. Default 3000. */
   readonly connectTimeoutMs?: number;
   readonly maxBytes?: number;
+  /**
+   * TLS key-exchange groups, colon separated, most preferred first. Default: the hybrid post-quantum group
+   * first with classical groups behind it (`X25519MLKEM768:X25519:prime256v1:secp384r1`), or only the
+   * classical ones when this runtime doesn't have the hybrid group. A server that doesn't speak the hybrid
+   * group still connects with a classical one.
+   */
+  readonly tlsGroups?: string;
+  /** Fail with `post_quantum_tls_unavailable` when this runtime can't offer the hybrid group, instead of falling back. Default false. */
+  readonly requirePostQuantumTls?: boolean;
   /** Test seam: how a host name is resolved. */
   readonly resolve?: (host: string) => Promise<readonly string[]>;
+}
+
+export const HYBRID_GROUP = "X25519MLKEM768";
+const CLASSICAL_GROUPS = "X25519:prime256v1:secp384r1";
+let hybridSupported: boolean | undefined;
+
+/** Whether this runtime's TLS library accepts the hybrid post-quantum group. Checked once. Says nothing about any server. */
+export function postQuantumTlsSupported(): boolean {
+  if (hybridSupported === undefined) {
+    try {
+      createSecureContext({ ecdhCurve: HYBRID_GROUP });
+      hybridSupported = true;
+    } catch {
+      hybridSupported = false;
+    }
+  }
+  return hybridSupported;
+}
+
+/** The groups to offer, and whether a hybrid group is among them. */
+function resolveGroups(options: SafeFetchOptions): string {
+  if (options.tlsGroups !== undefined) {
+    if (!/^[A-Za-z0-9_:-]{1,200}$/.test(options.tlsGroups)) throw new ConnectorError("config_invalid", "tlsGroups is a colon separated list of group names.");
+    if (options.requirePostQuantumTls && !options.tlsGroups.split(":").includes(HYBRID_GROUP)) throw new ConnectorError("config_invalid", "requirePostQuantumTls needs X25519MLKEM768 in tlsGroups.");
+    return options.tlsGroups;
+  }
+  return postQuantumTlsSupported() ? `${HYBRID_GROUP}:${CLASSICAL_GROUPS}` : CLASSICAL_GROUPS;
 }
 
 const REFUSED = "That address is not allowed.";
@@ -74,7 +111,7 @@ interface Hop {
   readonly body: Buffer;
 }
 
-function once(url: URL, address: string, init: { method: string; headers: Headers; body?: Buffer }, o: Required<Pick<SafeFetchOptions, "timeoutMs" | "connectTimeoutMs" | "maxBytes">>, signal?: AbortSignal | null): Promise<Hop> {
+function once(url: URL, address: string, init: { method: string; headers: Headers; body?: Buffer }, o: Required<Pick<SafeFetchOptions, "timeoutMs" | "connectTimeoutMs" | "maxBytes" | "tlsGroups">>, signal?: AbortSignal | null): Promise<Hop> {
   return new Promise((resolve, reject) => {
     const secure = url.protocol === "https:";
     const headers: Record<string, string> = {};
@@ -90,7 +127,7 @@ function once(url: URL, address: string, init: { method: string; headers: Header
       path: `${url.pathname}${url.search}`,
       headers,
       agent: false,
-      ...(secure ? { servername: isIP(url.hostname) ? undefined : url.hostname } : {}),
+      ...(secure ? { servername: isIP(url.hostname) ? undefined : url.hostname, ecdhCurve: o.tlsGroups } : {}),
     });
     const fail = (e: Error) => {
       req.destroy();
@@ -166,6 +203,10 @@ async function bodyOf(init: RequestInit | undefined, headers: Headers): Promise<
  * request that carries credentials, codes or bodies.
  */
 export function createSafeFetch(options: SafeFetchOptions = {}): typeof fetch {
+  if (options.requirePostQuantumTls && !postQuantumTlsSupported()) {
+    throw new ConnectorError("post_quantum_tls_unavailable", "This runtime cannot offer hybrid post-quantum TLS (X25519MLKEM768), and requirePostQuantumTls is set.");
+  }
+  const tlsGroups = resolveGroups(options);
   const timeoutMs = options.timeoutMs ?? 10_000;
   const connectTimeoutMs = options.connectTimeoutMs ?? 3_000;
   const maxBytes = options.maxBytes ?? 1_048_576;
@@ -183,7 +224,7 @@ export function createSafeFetch(options: SafeFetchOptions = {}): typeof fetch {
       let lastError: unknown;
       for (const address of addresses.slice(0, 3)) {
         try {
-          result = await once(url, address, { method, headers, body }, { timeoutMs, connectTimeoutMs, maxBytes }, init?.signal);
+          result = await once(url, address, { method, headers, body }, { timeoutMs, connectTimeoutMs, maxBytes, tlsGroups }, init?.signal);
           break;
         } catch (e) {
           lastError = e;

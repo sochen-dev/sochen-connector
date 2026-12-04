@@ -6,7 +6,7 @@ export { builtinCatalog, loadCatalog, catalogAppSchema } from "./catalog/index.j
 export type { CatalogApp, CatalogAppInput, ToolEntry } from "./catalog/index.js";
 export { createSealer } from "./crypto/index.js";
 export type { KeyRingInput, SealKind, Sealer } from "./crypto/index.js";
-export { createSafeFetch, checkUrl } from "./net/safe-fetch.js";
+export { createSafeFetch, checkUrl, postQuantumTlsSupported } from "./net/safe-fetch.js";
 export type { SafeFetchOptions } from "./net/safe-fetch.js";
 export { isBlockedAddress } from "./net/address.js";
 export { decide, effectiveRisk, baselineDecision, toolFingerprint } from "./policy/index.js";
