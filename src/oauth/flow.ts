@@ -2,6 +2,7 @@ import { exchangeAuthorization, refreshAuthorization, registerClient, startAutho
 import { InvalidClientError, InvalidGrantError, UnauthorizedClientError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { createHash } from "node:crypto";
+import { spyFetch, Unavailable } from "../failure.js";
 import { ConnectorError } from "../types.js";
 import type { ValidatedServer } from "./types.js";
 
@@ -76,13 +77,17 @@ export class TokensRefused extends ConnectorError {
   }
 }
 
+/** No access token is trusted for longer than ten years, whatever the server says. */
+const MAX_LIFETIME_S = 315_360_000;
+
 function toTokens(t: OAuthTokens, now: number, requested: readonly string[] | undefined, previousRefresh?: string): Tokens {
   if (!t.access_token || t.token_type?.toLowerCase() !== "bearer") throw new ConnectorError("token_invalid", "The app sent an unusable token.");
   const tokens: Tokens = {
     accessToken: t.access_token,
     ...((t.refresh_token ?? previousRefresh) ? { refreshToken: t.refresh_token ?? previousRefresh } : {}),
     ...(t.scope ? { scope: t.scope } : {}),
-    expiresAt: typeof t.expires_in === "number" && t.expires_in > 0 ? now + t.expires_in * 1000 : null,
+    // A whole number of seconds, bounded: a fractional or enormous value must never reach a bigint column.
+    expiresAt: typeof t.expires_in === "number" && Number.isFinite(t.expires_in) && t.expires_in >= 1 ? now + Math.min(Math.floor(t.expires_in), MAX_LIFETIME_S) * 1000 : null,
   };
   // A grant may be narrower than what was asked, never wider.
   if (requested?.length && t.scope) {
@@ -96,7 +101,9 @@ export async function exchange(server: ValidatedServer, client: OAuthClientInfor
   let t: OAuthTokens;
   try {
     t = await exchangeAuthorization(server.issuer, { metadata: server.metadata, clientInformation: client, authorizationCode: code, codeVerifier: verifier, redirectUri, resource: new URL(resource), fetchFn });
-  } catch {
+  } catch (e) {
+    // The server no longer knows our registration: the caller marks it dead so the next sign-in registers again.
+    if (e instanceof InvalidClientError) throw new ConnectorError("invalid_client", "The app no longer recognises this application.");
     throw new ConnectorError("exchange_failed", "The app did not accept the sign-in.");
   }
   return toTokens(t, now, requested);
@@ -108,18 +115,22 @@ export async function exchange(server: ValidatedServer, client: OAuthClientInfor
  */
 export async function refresh(server: ValidatedServer, client: OAuthClientInformationMixed, refreshToken: string, resource: string, requested: readonly string[] | undefined, now: number, fetchFn: typeof fetch): Promise<Tokens> {
   let t: OAuthTokens;
+  const spy = spyFetch(fetchFn, () => now);
   try {
-    t = await refreshAuthorization(server.issuer, { metadata: server.metadata, clientInformation: client, refreshToken, resource: new URL(resource), fetchFn });
+    t = await refreshAuthorization(server.issuer, { metadata: server.metadata, clientInformation: client, refreshToken, resource: new URL(resource), fetchFn: spy.fetch });
   } catch (e) {
     if (e instanceof InvalidClientError) throw new ConnectorError("invalid_client", "The app no longer recognises this application.");
     if (e instanceof InvalidGrantError || e instanceof UnauthorizedClientError) throw new ConnectorError("invalid_grant", "The sign-in is no longer valid.");
-    throw new ConnectorError("refresh_unavailable", "Could not renew the sign-in just now.", true);
+    throw new Unavailable("refresh_unavailable", "Could not renew the sign-in just now.", spy.cause(), spy.retryAfterMs());
   }
   return toTokens(t, now, requested, refreshToken);
 }
 
-/** RFC 7009. Resolves true when the server answered 2xx. */
-export async function revoke(endpoint: string, client: OAuthClientInformationMixed, token: string, hint: "refresh_token" | "access_token", fetchFn: typeof fetch): Promise<boolean> {
+/**
+ * RFC 7009. "ok" when the server answered 2xx. "unsupported" when it answered 400, which is how a server
+ * says it doesn't revoke that kind of token (unsupported_token_type): trying again won't change that.
+ */
+export async function revoke(endpoint: string, client: OAuthClientInformationMixed, token: string, hint: "refresh_token" | "access_token", fetchFn: typeof fetch): Promise<"ok" | "unsupported" | "failed"> {
   const body = new URLSearchParams({ token, token_type_hint: hint });
   const headers: Record<string, string> = { accept: "application/json" };
   const secret = (client as { client_secret?: string }).client_secret;
@@ -127,8 +138,9 @@ export async function revoke(endpoint: string, client: OAuthClientInformationMix
   else body.set("client_id", client.client_id);
   try {
     const res = await fetchFn(endpoint, { method: "POST", headers, body });
-    return res.status >= 200 && res.status < 300;
+    if (res.status >= 200 && res.status < 300) return "ok";
+    return res.status === 400 ? "unsupported" : "failed";
   } catch {
-    return false;
+    return "failed";
   }
 }

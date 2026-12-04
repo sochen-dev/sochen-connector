@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Connector } from "../connector.js";
-import { type Principal, samePrincipal } from "../types.js";
+import { ConnectorError, type Principal, samePrincipal } from "../types.js";
+import { withTimeout } from "../util.js";
 
 export interface HttpOptions {
   /**
@@ -56,6 +57,8 @@ function cookieValue(request: Request, name: string): string | undefined {
 }
 
 const MAX_FORM_BYTES = 2048;
+/** A host hook that doesn't answer in this long counts as failed. */
+const HOST_TIMEOUT_MS = 5_000;
 
 /** Reads a small form body, giving up as soon as it passes the cap instead of reading it all first. Null when too large or unreadable. */
 async function readSmallBody(request: Request, max: number): Promise<string | null> {
@@ -89,13 +92,23 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
   const clearCookie = `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
   const who = async (request: Request): Promise<{ ok: true; principal: Principal | null } | { ok: false }> => {
     try {
-      return { ok: true, principal: (await options.resolvePrincipal(request)) ?? null };
+      return { ok: true, principal: (await withTimeout(Promise.resolve(options.resolvePrincipal(request)), HOST_TIMEOUT_MS)) ?? null };
     } catch {
       return { ok: false };
     }
   };
 
+  /** A store error is the server's trouble, not a bad link: it gets a 503 (with the page's headers) and never escapes the handler. */
   const start = async (request: Request): Promise<Response> => {
+    try {
+      return await startPage(request);
+    } catch (e) {
+      connector.reportStoreError("start", e);
+      return errorPage(503);
+    }
+  };
+
+  const startPage = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const pendingId = url.searchParams.get("p");
     if (!pendingId || pendingId.length > 64 || (request.method !== "GET" && request.method !== "POST")) return errorPage();
@@ -113,7 +126,7 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
         const nonce = fresh;
         let account: string;
         try {
-          account = await options.describePrincipal(pending.principal);
+          account = await withTimeout(Promise.resolve(options.describePrincipal(pending.principal)), HOST_TIMEOUT_MS);
         } catch {
           return errorPage(500);
         }
@@ -123,8 +136,9 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
           200,
           { "set-cookie": setCookie(nonce) },
         );
-      } catch {
-        return errorPage();
+      } catch (e) {
+        if (e instanceof ConnectorError) return errorPage();
+        throw e;
       }
     }
 
@@ -137,8 +151,9 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     if (!cookie || !formNonce || cookie !== formNonce) return errorPage(403);
     try {
       return redirect(await connector.startInBrowser(pendingId, cookie, { confirmedWithoutSession: true }), { "set-cookie": setCookie(cookie) });
-    } catch {
-      return errorPage();
+    } catch (e) {
+      if (e instanceof ConnectorError) return errorPage();
+      throw e;
     }
   };
 

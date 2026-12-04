@@ -5,12 +5,16 @@ import { builtinCatalog, loadCatalog } from "./catalog/index.js";
 import type { CatalogApp, CatalogAppInput } from "./catalog/schema.js";
 import { createSealer, type KeyRingInput, type Sealer } from "./crypto/index.js";
 import { createSafeFetch } from "./net/safe-fetch.js";
-import { discoverServer, drifted, resourceOf } from "./oauth/discovery.js";
+import { drifted, resourceOf } from "./oauth/discovery.js";
 import * as flow from "./oauth/flow.js";
+import { DiscoveryGuard } from "./oauth/guard.js";
 import type { GrantPayload, PendingPayload } from "./oauth/types.js";
 import { decide as decidePolicy, type PolicyHooks, type PolicyInput, type PolicyResult } from "./policy/index.js";
-import type { ClientRecord, PendingRecord, Store } from "./store/types.js";
+import type { ConnectorEvent } from "./events.js";
+import { type FailureCause, Unavailable } from "./failure.js";
+import type { ClientRecord, GrantRecord, PendingRecord, Store, StoreStats } from "./store/types.js";
 import { assertPrincipal, AuthorizationRequiredError, ConnectorError, type Principal, samePrincipal } from "./types.js";
+import { pollDelay, raceSignal, sleep, withTimeout } from "./util.js";
 
 export interface ConnectorHooks extends PolicyHooks {
   /** False for a frozen or deleted account. Checked before every token is handed out and at the callback. */
@@ -48,9 +52,46 @@ export interface ConnectorConfig {
   /** Audit rows older than this many days are removed by `purge()`. Default 365. */
   readonly auditRetentionDays?: number;
   readonly onAuditError?: (errorName: string) => void;
+  /**
+   * Called for refresh failures (with the class of the cause), revocation outcomes, breaker state
+   * changes and store errors. Events never carry a token, a code, a secret or a person's id. It must
+   * not throw; if it does, the error is ignored.
+   */
+  readonly onEvent?: (event: ConnectorEvent) => void;
+  /** Discovery cache and per-issuer circuit breaker. The defaults suit most hosts. */
+  readonly discovery?: DiscoveryTuning;
   /** Tests only: plain http to loopback. Refused when NODE_ENV is "production". */
   readonly allowInsecureLocalhost?: boolean;
   readonly now?: () => number;
+}
+
+export interface DiscoveryTuning {
+  /** How long a successful discovery is reused. Default 60000. */
+  readonly cacheTtlMs?: number;
+  /** Consecutive unreachable answers from one issuer that open its breaker. Default 3. */
+  readonly breakerThreshold?: number;
+  /** How long an open breaker refuses before it lets one trial call through. Default 30000. */
+  readonly breakerCooldownMs?: number;
+}
+
+export interface Health {
+  /** Store reachable and key ring usable. */
+  readonly ok: boolean;
+  readonly store: { readonly reachable: boolean; readonly latencyMs?: number };
+  readonly keyRing: { readonly ok: boolean; readonly currentKeyId: string; readonly keyIds: readonly string[] };
+  /** Absent when the store could not be reached. */
+  readonly revocations?: { readonly queued: number; readonly oldestAgeMs: number | null };
+  /** Sealed records still under a key other than the current one. When all four are zero, an old key can be dropped. */
+  readonly underOtherKey?: StoreStats["underOtherKey"];
+  /** Issuers whose circuit breaker is open or half-open. */
+  readonly openBreakers: readonly string[];
+}
+
+export interface MaintainResult {
+  readonly revocations: { done: number; retried: number; gaveUp: number };
+  readonly purged: { pending: number; audit: number; counters: number };
+  /** False when the time budget ran out before everything due was done; the next call carries on. */
+  readonly complete: boolean;
 }
 
 export interface AccessToken {
@@ -70,10 +111,26 @@ const LEASE_MS = 15_000;
 const REFRESH_DEADLINE_MS = 8_000;
 const RENEW_EARLY_MS = 60_000;
 const HOUR = 3_600_000;
+/** A refresh's new tokens are written back up to this many more times if the store throws. */
+const WRITE_RETRIES = 3;
+/** After a failed refresh this process won't try the same grant again for 2 s, doubling to 5 min (more if the server said so). */
+const BACKOFF_BASE_MS = 2_000;
+const BACKOFF_MAX_MS = 5 * 60_000;
+const BACKOFF_ENTRIES = 1_000;
+/** How long a revocation may take when someone is waiting for it, both tokens together. */
+const REVOKE_BUDGET_MS = 3_000;
+const MAX_REVOCATION_ATTEMPTS = 10;
+/** A claimed revocation row is left alone this long, so concurrent workers don't repeat it. */
+const REVOCATION_CLAIM_MS = 120_000;
+const REVOCATION_WORKERS = 4;
+/** Hooks that never answer are given up on after this long. */
+const HOOK_TIMEOUT_MS = 2_000;
+/** A sign-in is kept this long after it expires, so a callback that arrived just in time can still finish. */
+const PENDING_PURGE_GRACE_MS = 2 * 60_000;
+const PURGE_BATCH = 1_000;
 /** Codes a provider may send as `error`. Anything else becomes "server_error". Free text is never kept. */
 const PROVIDER_ERRORS = new Set(["access_denied", "invalid_request", "unauthorized_client", "unsupported_response_type", "invalid_scope", "server_error", "temporarily_unavailable"]);
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const b64u = (n: number) => randomBytes(n).toString("base64url");
 
 const withDeadline = (fetchFn: typeof fetch, ms: number): typeof fetch => withSignal(fetchFn, AbortSignal.timeout(ms));
@@ -102,6 +159,12 @@ export class Connector {
   private readonly baseUrl: string;
   private readonly retentionDays: number;
   private readonly serial = new Map<string, Promise<unknown>>();
+  private readonly onEvent: ((event: ConnectorEvent) => void) | undefined;
+  private readonly guard: DiscoveryGuard;
+  /** One token lookup per (person, app) at a time in this process: concurrent callers share its result. */
+  private readonly inflight = new Map<string, Promise<AccessToken>>();
+  /** Grants whose last refresh failed, and when this process will try again. Bounded. */
+  private readonly backoff = new Map<string, { failures: number; until: number }>();
 
   constructor(config: ConnectorConfig) {
     this.allowInsecureLocalhost = config.allowInsecureLocalhost === true;
@@ -123,7 +186,15 @@ export class Connector {
     this.sealer = createSealer(config.keys);
     this.hooks = config.hooks ?? {};
     this.now = config.now ?? Date.now;
-    this.audit = new AuditWriter(this.store, this.now, config.onAuditError);
+    this.onEvent = config.onEvent;
+    this.audit = new AuditWriter(this.store, this.now, (name) => {
+      try {
+        config.onAuditError?.(name);
+      } catch {
+        /* the host's callback */
+      }
+      this.reportStoreError("audit.write", name);
+    });
     this.catalog = loadCatalog((config.catalog ?? builtinCatalog) as readonly CatalogAppInput[], { allowInsecureLocalhost: this.allowInsecureLocalhost });
     this.limits = {
       pendingPerPrincipalPerHour: config.limits?.pendingPerPrincipalPerHour ?? 10,
@@ -137,6 +208,21 @@ export class Connector {
     const opts = { allowInsecureLocalhost: this.allowInsecureLocalhost };
     this.discoveryFetch = createSafeFetch({ ...opts, followRedirects: true });
     this.strictFetch = createSafeFetch({ ...opts, followRedirects: false });
+    this.guard = new DiscoveryGuard({ ...opts, now: this.now, emit: (e) => this.emit(e), ...config.discovery });
+  }
+
+  private emit(event: ConnectorEvent): void {
+    try {
+      this.onEvent?.(event);
+    } catch {
+      /* the host's callback must not break the library */
+    }
+  }
+
+  /** Reports a failed store call to `onEvent`: the operation and the error's class name, nothing else. @internal */
+  reportStoreError(operation: string, error: unknown): void {
+    const name = typeof error === "string" ? error : error instanceof Error ? error.name : "Error";
+    this.emit({ type: "store_error", operation, error: /^[A-Za-z0-9_.]{1,64}$/.test(name) ? name : "Error" });
   }
 
   app(id: string): CatalogApp {
@@ -158,7 +244,7 @@ export class Connector {
   private async active(p: Principal): Promise<boolean> {
     if (!this.hooks.isActive) return true;
     try {
-      return (await this.hooks.isActive(p)) === true;
+      return (await withTimeout(Promise.resolve(this.hooks.isActive(p)), HOOK_TIMEOUT_MS)) === true;
     } catch {
       return false;
     }
@@ -184,7 +270,9 @@ export class Connector {
   /** Decides one tool call and records the decision (never its arguments). */
   async decide(input: PolicyInput): Promise<PolicyResult> {
     const result = await decidePolicy(input, this.hooks);
-    await this.audit.write({ type: "tool_decision", principal: input.principal, appId: input.app.id, tool: input.toolName, risk: result.risk, decision: result.decision });
+    const recorded = await this.audit.write({ type: "tool_decision", principal: input.principal, appId: input.app.id, tool: input.toolName, risk: result.risk, decision: result.decision });
+    // Money and messages are never approved without a record: if the record can't be written, the call is denied.
+    if (!recorded && (result.risk === "money" || result.risk === "message")) return { decision: "deny", risk: result.risk };
     return result;
   }
 
@@ -223,7 +311,7 @@ export class Connector {
     await this.limit(`pending:p:${who}`, HOUR, this.limits.pendingPerPrincipalPerHour);
     await this.limit("pending:global", 60_000, this.limits.pendingGlobalPerMinute);
 
-    const server = await discoverServer(app, { fetch: this.discoveryFetch, allowInsecureLocalhost: this.allowInsecureLocalhost });
+    const server = await this.guard.discover(app, this.discoveryFetch);
     const scope = app.scopes?.join(" ");
     const { key: clientKey, info } = await this.ensureClient(app, server, principal, who, scope);
     const resource = resourceOf(app);
@@ -304,9 +392,21 @@ export class Connector {
   }
 
   /** The registration no longer works at the server. Marks it dead (compare-and-set on what was used) so the next sign-in registers a new one. */
-  private async markClientDead(key: string, issuer: string, usedSealed: string): Promise<void> {
+  private async markClientDead(key: string, issuer: string, usedSealed: string): Promise<boolean> {
     const dead = this.sealer.seal("client", this.clientFields(issuer, this.redirectUri), JSON.stringify({ dead: true, at: this.now() }));
-    await this.store.updateClientSealed(key, usedSealed, dead);
+    return this.store.updateClientSealed(key, usedSealed, dead);
+  }
+
+  /**
+   * Forgets this host's registration at the app's authorization server, so the next sign-in registers
+   * again. For when the server fails at its own sign-in page (which the library can't see) after
+   * discarding registrations. Grants already made are kept. False when there was no registration.
+   */
+  async resetClient(appId: string): Promise<boolean> {
+    const app = this.app(appId);
+    const key = flow.clientKeyOf(app.issuer, this.redirectUri);
+    const rec = await this.store.getClient(key);
+    return rec ? this.markClientDead(key, app.issuer, rec.sealed) : false;
   }
 
   /** What the start page may show about a pending sign-in. Never any secret. */
@@ -365,7 +465,11 @@ export class Connector {
     }
     const done = async (outcome: string | null): Promise<CallbackOutcome> => {
       if (outcome) {
-        await this.store.transitionPending(p.id, ["completing"], { status: "failed", outcome });
+        try {
+          await this.store.transitionPending(p.id, ["completing"], { status: "failed", outcome });
+        } catch (e) {
+          this.reportStoreError("pending.transition", e); // the browser still goes back to eve, which reports a retryable failure
+        }
         await this.audit.write({ type: "signin_failed", principal: p.principal, appId: p.appId, code: outcome });
       }
       const to = new URL(payload.callbackUrl);
@@ -391,12 +495,19 @@ export class Connector {
     if (!app) return done("app_unknown");
     let tokens: flow.Tokens;
     let info: OAuthClientInformationMixed;
+    let usedClient: string | undefined;
     try {
-      info = (await this.loadClient(payload.clientKey, payload.server.issuer)).info;
+      const client = await this.loadClient(payload.clientKey, payload.server.issuer);
+      info = client.info;
+      usedClient = client.sealed;
       tokens = await flow.exchange(payload.server, info, code, payload.verifier, this.redirectUri, payload.resource, app.scopes, this.now(), withDeadline(this.strictFetch, 10_000));
     } catch (e) {
       // The server did issue tokens, but we refuse them: they are revoked, not just dropped.
       if (e instanceof flow.TokensRefused) await this.revokeIssued(p.principal, app, payload, e.tokens);
+      // The server forgot our registration: mark it dead so the next sign-in (anyone's) registers again.
+      if (e instanceof ConnectorError && e.code === "invalid_client" && usedClient) {
+        await this.markClientDead(payload.clientKey, payload.server.issuer, usedClient).catch((x) => this.reportStoreError("client.update", x));
+      }
       return done(e instanceof ConnectorError && /^[a-z_]+$/.test(e.code) ? e.code : "exchange_failed");
     }
 
@@ -416,14 +527,21 @@ export class Connector {
     // The sign-in is marked done first: if it was purged meanwhile (the account was deleted) that
     // fails and nothing is stored. Only then is the grant written, replacing an older one by compare-and-set.
     let stored = false;
-    if (await this.store.transitionPending(p.id, ["completing"], { status: "succeeded" })) {
-      try {
-        stored = await this.storeGrant(p.principal, app, record);
-      } catch {
-        stored = false;
+    try {
+      if (await this.store.transitionPending(p.id, ["completing"], { status: "succeeded" })) {
+        try {
+          stored = await this.storeGrant(p.principal, app, record);
+        } catch (e) {
+          this.reportStoreError("grant.store", e);
+          // The write may have landed with only its answer lost: if the stored grant is this sign-in's, it stands.
+          stored = (await this.store.getGrant(p.principal, app.id).catch(() => undefined))?.writtenBy === p.id;
+        }
+        if (!stored) await this.store.transitionPending(p.id, ["succeeded"], { status: "failed", outcome: "store_failed" });
       }
-      if (!stored) await this.store.transitionPending(p.id, ["succeeded"], { status: "failed", outcome: "store_failed" });
+    } catch (e) {
+      this.reportStoreError("pending.transition", e);
     }
+    // Tokens we won't keep are revoked, and the browser still goes back to eve either way.
     if (!stored) {
       await this.revokeIssued(p.principal, app, payload, tokens);
       return done("store_failed");
@@ -431,7 +549,7 @@ export class Connector {
     await this.audit.write({ type: "signin_completed", principal: p.principal, appId: app.id });
     if (this.hooks.onConnected) {
       try {
-        await this.hooks.onConnected(p.principal, app);
+        await withTimeout(Promise.resolve(this.hooks.onConnected(p.principal, app)), HOOK_TIMEOUT_MS);
       } catch {
         /* the host's notification must not undo the sign-in */
       }
@@ -463,19 +581,28 @@ export class Connector {
       }
       const owner = randomUUID();
       let leased = await this.store.acquireLease(principal, app.id, owner, this.now(), LEASE_MS);
-      while (!leased) {
+      for (let polls = 0; !leased; polls += 1) {
         if (!(await this.store.getGrant(principal, app.id))) break;
         if (this.now() > deadline) return false;
-        await sleep(60);
+        await sleep(pollDelay(polls));
         leased = await this.store.acquireLease(principal, app.id, owner, this.now(), LEASE_MS);
       }
       if (!leased) continue;
       const old = this.openGrant(principal, app, leased.sealed);
+      // The old tokens are queued for revocation before the grant that holds them is replaced.
+      let queued: Queued | undefined;
+      try {
+        queued = old ? await this.queueRevocation(principal, app, old, leased.clientKey, 60_000) : undefined;
+      } catch (e) {
+        await this.store.releaseLease(principal, app.id, owner).catch(() => undefined);
+        throw e;
+      }
       if (await this.store.casReplaceGrant(principal, app.id, { version: leased.version, owner }, record)) {
         await this.audit.write({ type: "grant_replaced", principal, appId: app.id });
-        if (old) await this.revokeAll(principal, app, old, leased.clientKey);
+        if (queued) await this.revokeQueued(principal, app, queued);
         return true;
       }
+      if (queued) await this.store.deleteRevocation(queued.id).catch((e) => this.reportStoreError("revocation.delete", e)); // the old grant is still live
       await this.store.releaseLease(principal, app.id, owner);
       if ((await this.store.getPending(record.writtenBy))?.status !== "succeeded") return false;
     }
@@ -487,9 +614,13 @@ export class Connector {
     const refreshToken = tokens.refreshToken && tokens.refreshToken !== keepRefresh ? tokens.refreshToken : undefined;
     const payload: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(refreshToken ? { refreshToken } : {}), server: base.server, resource: base.resource };
     try {
-      await this.revokeAll(principal, app, payload, clientKey ?? base.clientKey!);
-    } catch {
-      /* best effort: the sign-in has already failed */
+      const queued = await this.queueRevocation(principal, app, payload, clientKey ?? base.clientKey!, 60_000);
+      if (queued) await this.revokeQueued(principal, app, queued);
+    } catch (e) {
+      // The queue is unreachable: one direct attempt is still better than leaving live tokens behind.
+      this.reportStoreError("revocation.enqueue", e);
+      const item = this.revokeItem(payload, clientKey ?? base.clientKey!);
+      if (item) await this.tryRevoke(item, REVOKE_BUDGET_MS);
     }
   }
 
@@ -521,33 +652,53 @@ export class Connector {
     }
   }
 
-  private fresh(expiresAt: number | null): boolean {
-    return expiresAt === null || expiresAt - RENEW_EARLY_MS > this.now();
+  /** Not yet due for renewal. Renews early by a fifth of the token's lifetime, at most 60 s, so short-lived tokens still get used. */
+  private fresh(g: Pick<GrantRecord, "expiresAt" | "updatedAt">): boolean {
+    if (g.expiresAt === null) return true;
+    const early = Math.max(0, Math.min(RENEW_EARLY_MS, Math.floor((g.expiresAt - g.updatedAt) / 5)));
+    return g.expiresAt - early > this.now();
   }
 
   /**
    * A current access token, renewed when it is about to lapse. Throws AuthorizationRequiredError
    * when there is no usable sign-in. Refresh runs under a short lease (no transaction is held
-   * across the network), and every write is compare-and-set.
+   * across the network), and every write is compare-and-set. Callers in this process who ask for
+   * the same person's token at the same moment share one lookup. After a failed refresh this process
+   * waits (2 s, doubling to 5 min, or as long as the server asked) before trying that grant again.
    */
   async getAccessToken(principal: Principal, appId: string): Promise<AccessToken> {
     assertPrincipal(principal);
     const app = this.app(appId);
     if (!(await this.active(principal))) throw new ConnectorError("account_inactive", "This account can't use connected apps right now.");
+    const key = JSON.stringify([principal.issuer, principal.id, appId]);
+    const running = this.inflight.get(key);
+    if (running) return running;
+    const run: Promise<AccessToken> = this.tokenFor(principal, app, key).finally(() => {
+      if (this.inflight.get(key) === run) this.inflight.delete(key);
+    });
+    this.inflight.set(key, run);
+    return run;
+  }
+
+  private async tokenFor(principal: Principal, app: CatalogApp, key: string): Promise<AccessToken> {
+    const appId = app.id;
     const deadline = this.now() + LEASE_MS + 3_000;
     const owner = randomUUID();
-    for (;;) {
+    for (let polls = 0; ; ) {
       const grant = await this.store.getGrant(principal, appId);
       if (!grant) throw new AuthorizationRequiredError(appId);
       const payload = this.openGrant(principal, app, grant.sealed);
       // Unreadable (changed catalog URL or issuer, wrong key, tampering): the person signs in again.
       if (!payload) throw new AuthorizationRequiredError(appId);
-      if (this.fresh(grant.expiresAt)) return { token: payload.accessToken, ...(grant.expiresAt !== null ? { expiresAt: grant.expiresAt } : {}) };
+      if (this.fresh(grant)) return { token: payload.accessToken, ...(grant.expiresAt !== null ? { expiresAt: grant.expiresAt } : {}) };
+
+      const hold = this.backoff.get(key);
+      if (hold && hold.until > this.now()) throw new ConnectorError("refresh_unavailable", "Could not renew the sign-in just now.", true);
 
       const leased = await this.store.acquireLease(principal, appId, owner, this.now(), LEASE_MS);
       if (!leased) {
         if (this.now() > deadline) throw new ConnectorError("refresh_busy", "Renewing the sign-in is taking too long.", true);
-        await sleep(60);
+        await sleep(pollDelay(polls++));
         continue;
       }
       try {
@@ -556,7 +707,7 @@ export class Connector {
           await this.store.casDeleteGrant(principal, appId, { owner, version: leased.version });
           throw new AuthorizationRequiredError(appId);
         }
-        if (this.fresh(leased.expiresAt)) {
+        if (this.fresh(leased)) {
           await this.store.releaseLease(principal, appId, owner);
           return { token: current.accessToken, ...(leased.expiresAt !== null ? { expiresAt: leased.expiresAt } : {}) };
         }
@@ -570,10 +721,10 @@ export class Connector {
         // One deadline for the whole refresh, so it ends well inside the lease.
         const deadlineSignal = AbortSignal.timeout(REFRESH_DEADLINE_MS);
         try {
-          const found = await discoverServer(app, { fetch: withSignal(this.discoveryFetch, deadlineSignal), allowInsecureLocalhost: this.allowInsecureLocalhost });
+          const found = await this.guard.discover(app, withSignal(this.discoveryFetch, deadlineSignal));
           if (drifted(current.server, found)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
           server = found;
-          const client = await this.loadClient(leased.clientKey, current.server.issuer);
+          const client = await raceSignal(this.loadClient(leased.clientKey, current.server.issuer), deadlineSignal);
           usedClient = client.sealed;
           // The shared registration was replaced since this grant was made: its refresh token belongs to the old one.
           if (current.clientId && client.info.client_id !== current.clientId) throw new ConnectorError("client_replaced", "The app's registration was replaced.");
@@ -584,6 +735,7 @@ export class Connector {
           await this.audit.write({ type: "refresh_failed", principal, appId, code });
           // Only a real refusal ends a grant: the refresh token is dead, the server changed under it, or its client is gone for good.
           if (code === "invalid_grant" || code === "server_drift" || code === "client_missing") {
+            this.emit({ type: "refresh_failed", appId, code, cause: { kind: code === "invalid_grant" ? "invalid_grant" : "other" } });
             await this.dropGrant(principal, app, { owner, version: leased.version }, code);
             throw new AuthorizationRequiredError(appId);
           }
@@ -591,20 +743,35 @@ export class Connector {
           // until a new sign-in replaces it, and everyone's next sign-in registers afresh. Only the people whose
           // refresh tokens belonged to that registration are asked to sign in again.
           if (code === "invalid_client" || code === "client_dead" || code === "client_replaced") {
+            this.emit({ type: "refresh_failed", appId, code, cause: { kind: "invalid_client" } });
             if (code === "invalid_client" && usedClient) await this.markClientDead(leased.clientKey, current.server.issuer, usedClient).catch(() => undefined);
             await this.store.releaseLease(principal, appId, owner);
             throw new AuthorizationRequiredError(appId);
           }
           // Anything else (a network error, metadata that doesn't match, a refused scope) may pass: keep the grant and try later.
+          const failure: FailureCause = e instanceof Unavailable ? e.failure : { kind: e instanceof ConnectorError && e.code === "timeout" ? "timeout" : "other" };
+          const backoffMs = this.holdOff(key, e instanceof Unavailable ? e.retryAfterMs : undefined);
+          this.emit({ type: "refresh_failed", appId, code, cause: failure, backoffMs });
           await this.store.releaseLease(principal, appId, owner);
           throw new ConnectorError("refresh_unavailable", "Could not renew the sign-in just now.", true);
         }
+        this.backoff.delete(key);
         const next: GrantPayload = { ...current, accessToken: tokens.accessToken, ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.scope ? { scope: tokens.scope } : {}), server };
-        const ok = await this.store.casUpdateGrant(principal, appId, { version: leased.version, owner }, {
+        const patch = {
           sealed: this.sealer.seal("grant", this.grantFields(principal, app), JSON.stringify(next)),
           expiresAt: tokens.expiresAt,
+          updatedAt: this.now(),
           ...(tokens.scope ? { scopes: tokens.scope.split(/\s+/).filter(Boolean) } : {}),
-        });
+        };
+        let ok: boolean;
+        try {
+          ok = await this.saveRefreshed(principal, appId, { version: leased.version, owner }, patch);
+        } catch {
+          // The store stayed down for the whole retry window. What the server issued is valid, so the caller gets it;
+          // the stored refresh token may now be one the server has retired, which the next refresh will find out.
+          await this.audit.write({ type: "refresh_failed", principal, appId, code: "store_failed" });
+          return { token: tokens.accessToken, ...(tokens.expiresAt !== null ? { expiresAt: tokens.expiresAt } : {}) };
+        }
         if (!ok) {
           // The grant was replaced or deleted while we refreshed. What the server just issued is revoked, not dropped.
           await this.revokeIssued(principal, app, { server, resource: current.resource }, tokens, leased.clientKey, current.refreshToken);
@@ -622,14 +789,60 @@ export class Connector {
     }
   }
 
-  /** Deletes the grant under a held lease (compare-and-set), audits, and queues revocation of what it held. */
+  /**
+   * Writes a refresh's result under the lease. A store error is retried a few times (about 3 s in all,
+   * well inside the lease), because the server has already retired the old refresh token: losing this
+   * write loses the grant. If an earlier try threw and a later one finds the version moved, the write
+   * may have landed with only its answer lost, so the stored grant is compared before calling it lost.
+   */
+  private async saveRefreshed(principal: Principal, appId: string, lease: { version: number; owner: string }, patch: Parameters<Store["casUpdateGrant"]>[3]): Promise<boolean> {
+    let threw = false;
+    for (let i = 0; ; i += 1) {
+      try {
+        if (await this.store.casUpdateGrant(principal, appId, lease, patch)) return true;
+        return threw ? (await this.store.getGrant(principal, appId))?.sealed === patch.sealed : false;
+      } catch (e) {
+        threw = true;
+        this.reportStoreError("grant.update", e);
+        if (i >= WRITE_RETRIES) throw e;
+        await sleep(250 * 3 ** i);
+      }
+    }
+  }
+
+  /** Records a failed refresh for this grant and returns how long this process will now refuse to try again. */
+  private holdOff(key: string, retryAfterMs: number | undefined): number {
+    const failures = (this.backoff.get(key)?.failures ?? 0) + 1;
+    const base = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1));
+    const ms = Math.max(retryAfterMs ?? 0, Math.round(base * (0.8 + Math.random() * 0.4)));
+    this.backoff.delete(key);
+    this.backoff.set(key, { failures, until: this.now() + ms });
+    if (this.backoff.size > BACKOFF_ENTRIES) {
+      for (const [k, v] of this.backoff) if (v.until <= this.now()) this.backoff.delete(k);
+      while (this.backoff.size > BACKOFF_ENTRIES) this.backoff.delete(this.backoff.keys().next().value!);
+    }
+    return ms;
+  }
+
+  /**
+   * Deletes the grant under a held lease (compare-and-set) and audits. Revocation of what it held is
+   * queued first, so a crash between the two can't leave live tokens that nothing will revoke; the
+   * queue is worked by `maintain()`, so this path never waits on the app's server.
+   */
   private async dropGrant(principal: Principal, app: CatalogApp, lease: { owner: string; version: number }, code: string): Promise<boolean> {
     const rec = await this.store.getGrant(principal, app.id);
     const payload = rec ? this.openGrant(principal, app, rec.sealed) : undefined;
-    const deleted = await this.store.casDeleteGrant(principal, app.id, lease);
-    if (!deleted) return false;
+    const queued = payload ? await this.queueRevocation(principal, app, payload, rec!.clientKey, 5_000) : undefined;
+    const deleted = await this.store.casDeleteGrant(principal, app.id, lease).catch(async (e) => {
+      if (queued) await this.store.deleteRevocation(queued.id).catch(() => undefined);
+      throw e;
+    });
+    if (!deleted) {
+      if (queued) await this.store.deleteRevocation(queued.id).catch((e) => this.reportStoreError("revocation.delete", e));
+      return false;
+    }
     await this.audit.write({ type: "grant_expired", principal, appId: app.id, code });
-    if (payload) await this.revokeAll(principal, app, payload, rec!.clientKey);
+    if (queued) await this.audit.write({ type: "revoke_failed", principal, appId: app.id, code: "queued" });
     return true;
   }
 
@@ -637,81 +850,147 @@ export class Connector {
   async invalidate(principal: Principal, appId: string): Promise<void> {
     assertPrincipal(principal);
     this.app(appId);
+    this.inflight.delete(JSON.stringify([principal.issuer, principal.id, appId]));
     await this.store.expireGrant(principal, appId);
   }
 
   // ---- revoke and delete ----
-  private async revokeAll(principal: Principal, app: CatalogApp, payload: GrantPayload, clientKey: string): Promise<void> {
+  private revokeItem(payload: GrantPayload, clientKey: string): RevokeItem | undefined {
     const endpoint = payload.server.revocationEndpoint;
-    if (!endpoint) return;
-    const item = { endpoint, issuer: payload.server.issuer, clientKey, refreshToken: payload.refreshToken, accessToken: payload.accessToken };
-    if (!(await this.tryRevoke(item))) {
-      const id = randomUUID();
-      await this.store.enqueueRevocation({ id, principal, appId: app.id, sealed: this.sealer.seal("revocation", this.revocationFields(principal, app.id, id), JSON.stringify(item)), attempts: 1, nextAt: this.now() + 60_000, createdAt: this.now() });
-      await this.audit.write({ type: "revoke_failed", principal, appId: app.id, code: "queued" });
-    } else {
+    return endpoint ? { endpoint, issuer: payload.server.issuer, clientKey, refreshToken: payload.refreshToken, accessToken: payload.accessToken } : undefined;
+  }
+
+  /** Writes the revocation to the queue (sealed) and returns its id. Undefined when the server has no revocation endpoint. Throws when the queue can't be written. */
+  private async queueRevocation(principal: Principal, app: CatalogApp, payload: GrantPayload, clientKey: string, delayMs: number): Promise<Queued | undefined> {
+    const item = this.revokeItem(payload, clientKey);
+    if (!item) return undefined;
+    const id = randomUUID();
+    const now = this.now();
+    await this.store.enqueueRevocation({ id, principal, appId: app.id, sealed: this.sealer.seal("revocation", this.revocationFields(principal, app.id, id), JSON.stringify(item)), attempts: 1, nextAt: now + delayMs, createdAt: now });
+    return { id, item };
+  }
+
+  /** One short attempt for a queued revocation: sent, the row goes; not sent, it stays for `maintain()`. */
+  private async revokeQueued(principal: Principal, app: CatalogApp, queued: Queued): Promise<void> {
+    if (await this.tryRevoke(queued.item, REVOKE_BUDGET_MS)) {
+      await this.store.deleteRevocation(queued.id).catch((e) => this.reportStoreError("revocation.delete", e)); // a row left behind only means a repeat
       await this.audit.write({ type: "revoke", principal, appId: app.id });
+      this.emit({ type: "revocation", appId: app.id, outcome: "revoked" });
+    } else {
+      await this.audit.write({ type: "revoke_failed", principal, appId: app.id, code: "queued" });
+      this.emit({ type: "revocation", appId: app.id, outcome: "queued" });
     }
   }
 
-  private async tryRevoke(item: { endpoint: string; issuer: string; clientKey: string; refreshToken?: string; accessToken: string }): Promise<boolean> {
+  /**
+   * Revokes both tokens within one short budget, at the same time. Done when the refresh token is revoked
+   * and the access token either is, or the server says it doesn't revoke that kind (then there is nothing to retry).
+   */
+  private async tryRevoke(item: RevokeItem, budgetMs: number): Promise<boolean> {
     try {
       const client = (await this.loadClient(item.clientKey, item.issuer)).info;
-      const f = withDeadline(this.strictFetch, 5_000);
-      let ok = true;
-      if (item.refreshToken) ok = (await flow.revoke(item.endpoint, client, item.refreshToken, "refresh_token", f)) && ok;
-      ok = (await flow.revoke(item.endpoint, client, item.accessToken, "access_token", withDeadline(this.strictFetch, 5_000))) && ok;
-      return ok;
+      const f = withDeadline(this.strictFetch, budgetMs);
+      const [refresh, access] = await Promise.all([
+        item.refreshToken ? flow.revoke(item.endpoint, client, item.refreshToken, "refresh_token", f) : Promise.resolve("ok" as const),
+        flow.revoke(item.endpoint, client, item.accessToken, "access_token", f),
+      ]);
+      return refresh === "ok" && access !== "failed";
     } catch {
       return false;
     }
   }
 
-  /** Retries queued revocations. Call it now and then (a cron job). Gives up after 6 tries. */
+  /**
+   * Works queued revocations: claims up to `limit` due rows (no other worker gets them meanwhile) and
+   * retries them, a few at a time. Gives up on a row after 10 tries spread over about a day.
+   * `maintain()` calls this for you.
+   */
   async processRevocations(limit = 50): Promise<{ done: number; retried: number; gaveUp: number }> {
-    const out = { done: 0, retried: 0, gaveUp: 0 };
-    for (const r of await this.store.dueRevocations(this.now(), limit)) {
-      let item: Parameters<Connector["tryRevoke"]>[0];
-      try {
-        item = JSON.parse(this.sealer.open("revocation", this.revocationFields(r.principal, r.appId, r.id), r.sealed));
-      } catch {
-        await this.store.deleteRevocation(r.id);
-        out.gaveUp += 1;
-        continue;
-      }
-      if (await this.tryRevoke(item)) {
-        await this.store.deleteRevocation(r.id);
-        await this.audit.write({ type: "revoke", principal: r.principal, appId: r.appId });
-        out.done += 1;
-      } else if (r.attempts >= 6) {
-        await this.store.deleteRevocation(r.id);
-        await this.audit.write({ type: "revoke_failed", principal: r.principal, appId: r.appId, code: "gave_up" });
-        out.gaveUp += 1;
-      } else {
-        await this.store.rescheduleRevocation(r.id, r.attempts + 1, this.now() + Math.min(HOUR, 60_000 * 2 ** r.attempts));
-        out.retried += 1;
-      }
-    }
+    const { claimed: _claimed, ...out } = await this.revocationPass(limit, Infinity);
     return out;
   }
 
-  /** Deletes the grant locally first, then revokes at the server (best effort, retried from a queue). */
+  private async revocationPass(limit: number, deadline: number): Promise<{ done: number; retried: number; gaveUp: number; claimed: number }> {
+    const out = { done: 0, retried: 0, gaveUp: 0 };
+    const rows = await this.store.claimRevocations(this.now(), limit, REVOCATION_CLAIM_MS);
+    const queue = [...rows];
+    const worker = async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) {
+        try {
+          // Out of time: hand the row back unchanged so the next run takes it at once.
+          if (performance.now() >= deadline) await this.store.rescheduleRevocation(r.id, r.attempts, r.nextAt);
+          else await this.revokeOne(r, out);
+        } catch (e) {
+          this.reportStoreError("revocation.process", e); // its claim runs out and it is tried again
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(REVOCATION_WORKERS, rows.length) }, worker));
+    return { ...out, claimed: rows.length };
+  }
+
+  private async revokeOne(r: Awaited<ReturnType<Store["claimRevocations"]>>[number], out: { done: number; retried: number; gaveUp: number }): Promise<void> {
+    let item: RevokeItem;
+    try {
+      item = JSON.parse(this.sealer.open("revocation", this.revocationFields(r.principal, r.appId, r.id), r.sealed));
+    } catch {
+      await this.store.deleteRevocation(r.id);
+      out.gaveUp += 1;
+      return;
+    }
+    if (await this.tryRevoke(item, REVOKE_BUDGET_MS)) {
+      await this.store.deleteRevocation(r.id);
+      await this.audit.write({ type: "revoke", principal: r.principal, appId: r.appId });
+      this.emit({ type: "revocation", appId: r.appId, outcome: "revoked" });
+      out.done += 1;
+    } else if (r.attempts >= MAX_REVOCATION_ATTEMPTS) {
+      await this.store.deleteRevocation(r.id);
+      await this.audit.write({ type: "revoke_failed", principal: r.principal, appId: r.appId, code: "gave_up" });
+      this.emit({ type: "revocation", appId: r.appId, outcome: "gave_up" });
+      out.gaveUp += 1;
+    } else {
+      await this.store.rescheduleRevocation(r.id, r.attempts + 1, this.now() + Math.min(12 * HOUR, 60_000 * 2 ** r.attempts));
+      this.emit({ type: "revocation", appId: r.appId, outcome: "retry_scheduled" });
+      out.retried += 1;
+    }
+  }
+
+  /** Deletes the grant locally first, then revokes at the server (queued before the delete, retried from the queue). */
   async disconnect(principal: Principal, appId: string): Promise<boolean> {
     assertPrincipal(principal);
     const app = this.app(appId);
     const owner = randomUUID();
     const deadline = this.now() + LEASE_MS + 3_000;
     let leased = await this.store.acquireLease(principal, appId, owner, this.now(), LEASE_MS);
-    while (!leased) {
+    for (let polls = 0; !leased; polls += 1) {
       if (!(await this.store.getGrant(principal, appId))) return false;
       if (this.now() > deadline) throw new ConnectorError("disconnect_busy", "Try again in a moment.", true);
-      await sleep(60);
+      await sleep(pollDelay(polls));
       leased = await this.store.acquireLease(principal, appId, owner, this.now(), LEASE_MS);
     }
     const payload = this.openGrant(principal, app, leased.sealed);
-    if (!(await this.store.casDeleteGrant(principal, appId, { owner, version: leased.version }))) return false;
+    // The revocation is written before the grant is deleted: if it can't be, the grant stays and the caller may try again.
+    let queued: Queued | undefined;
+    try {
+      queued = payload ? await this.queueRevocation(principal, app, payload, leased.clientKey, 60_000) : undefined;
+    } catch (e) {
+      await this.store.releaseLease(principal, appId, owner).catch(() => undefined);
+      throw e;
+    }
+    let deleted: boolean;
+    try {
+      deleted = await this.store.casDeleteGrant(principal, appId, { owner, version: leased.version });
+    } catch (e) {
+      if (queued) await this.store.deleteRevocation(queued.id).catch(() => undefined);
+      await this.store.releaseLease(principal, appId, owner).catch(() => undefined);
+      throw e;
+    }
+    if (!deleted) {
+      if (queued) await this.store.deleteRevocation(queued.id).catch((e) => this.reportStoreError("revocation.delete", e));
+      return false;
+    }
     await this.audit.write({ type: "delete", principal, appId });
-    if (payload) await this.revokeAll(principal, app, payload, leased.clientKey);
+    if (queued) await this.revokeQueued(principal, app, queued);
     return true;
   }
 
@@ -720,30 +999,127 @@ export class Connector {
     return (await this.store.listGrants(principal)).map((g) => ({ appId: g.appId, scopes: g.scopes, connectedAt: g.createdAt }));
   }
 
-  /** Account deletion: every grant is deleted and revoked, pending sign-ins are purged. Audit rows stay until retention. */
+  /**
+   * Account deletion: every grant is deleted and revoked, pending sign-ins are purged. Audit rows stay
+   * until retention. An app that can't be disconnected doesn't stop the others; one error is thrown at
+   * the end, and running it again finishes the job.
+   */
   async deleteAllForPrincipal(principal: Principal): Promise<void> {
     assertPrincipal(principal);
     // Pending sign-ins go first: one that finishes after this can no longer store a grant.
     await this.store.deletePendingFor(principal);
+    let failed = 0;
     for (const g of await this.store.listGrants(principal)) {
-      if (this.catalog.some((a) => a.id === g.appId)) await this.disconnect(principal, g.appId);
-      else {
-        const owner = randomUUID();
-        if (await this.store.acquireLease(principal, g.appId, owner, this.now(), LEASE_MS)) await this.store.casDeleteGrant(principal, g.appId, { owner });
+      try {
+        if (this.catalog.some((a) => a.id === g.appId)) await this.disconnect(principal, g.appId);
+        else {
+          const owner = randomUUID();
+          if (await this.store.acquireLease(principal, g.appId, owner, this.now(), LEASE_MS)) await this.store.casDeleteGrant(principal, g.appId, { owner });
+        }
+      } catch (e) {
+        failed += 1;
+        this.reportStoreError("account.delete", e);
       }
     }
+    if (failed > 0) throw new ConnectorError("delete_incomplete", "Some apps could not be disconnected. Try again.", true);
     await this.audit.write({ type: "account_deleted", principal });
   }
 
   // ---- maintenance ----
   /** Removes expired pending sign-ins, finished rate-limit windows and audit rows past retention. */
   async purge(): Promise<{ pending: number; audit: number; counters: number }> {
-    const now = this.now();
-    return { pending: await this.store.purgeExpiredPending(now), counters: await this.store.purgeCounters(now), audit: await this.store.purgeAudit(now - this.retentionDays * 86_400_000) };
+    const { finished: _finished, ...out } = await this.purgeWithin(Infinity);
+    return out;
   }
 
-  /** Re-seals everything under the current key, so an old key can be retired from the ring. */
-  async reseal(): Promise<{ grants: number; clients: number }> {
+  /** Deletes in batches so no single statement is huge, until nothing is left or the deadline (a `performance.now()` value) passes. */
+  private async purgeWithin(deadline: number): Promise<{ pending: number; audit: number; counters: number; finished: boolean }> {
+    const out = { pending: 0, audit: 0, counters: 0, finished: true };
+    const now = this.now();
+    const steps = [
+      ["pending", (n: number) => this.store.purgeExpiredPending(now - PENDING_PURGE_GRACE_MS, n)],
+      ["counters", (n: number) => this.store.purgeCounters(now, n)],
+      ["audit", (n: number) => this.store.purgeAudit(now - this.retentionDays * 86_400_000, n)],
+    ] as const;
+    for (const [name, step] of steps) {
+      for (;;) {
+        if (performance.now() >= deadline) {
+          out.finished = false;
+          break;
+        }
+        const n = await step(PURGE_BATCH);
+        out[name] += n;
+        if (n < PURGE_BATCH) break;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Routine upkeep in one call, for a cron job or several instances at once: works queued revocations,
+   * then purges, within `budgetMs` (default 20000). Revocation rows are claimed and purges delete in
+   * batches that skip rows another worker holds, so concurrent calls don't repeat each other's work.
+   * When `complete` is false the budget ran out; the next call carries on.
+   */
+  async maintain(options: { budgetMs?: number } = {}): Promise<MaintainResult> {
+    const deadline = performance.now() + Math.max(1_000, options.budgetMs ?? 20_000);
+    const revocations = { done: 0, retried: 0, gaveUp: 0 };
+    let complete = true;
+    try {
+      for (;;) {
+        if (performance.now() >= deadline) {
+          complete = false;
+          break;
+        }
+        const pass = await this.revocationPass(50, deadline);
+        revocations.done += pass.done;
+        revocations.retried += pass.retried;
+        revocations.gaveUp += pass.gaveUp;
+        if (pass.claimed < 50) break;
+      }
+      const { finished, ...purged } = await this.purgeWithin(deadline);
+      return { revocations, purged, complete: complete && finished };
+    } catch (e) {
+      this.reportStoreError("maintain", e);
+      throw e;
+    }
+  }
+
+  /** For a readiness probe and for checking that an old key can be retired. Never throws. */
+  async health(): Promise<Health> {
+    const keyRing = { ok: this.keyRingWorks(), currentKeyId: this.sealer.currentKeyId, keyIds: this.sealer.keyIds };
+    const started = performance.now();
+    try {
+      const stats = await withTimeout(this.store.stats(this.sealer.currentKeyId), 3_000);
+      return {
+        ok: keyRing.ok,
+        store: { reachable: true, latencyMs: Math.round(performance.now() - started) },
+        keyRing,
+        revocations: { queued: stats.revocationsQueued, oldestAgeMs: stats.oldestRevocationAt === null ? null : Math.max(0, this.now() - stats.oldestRevocationAt) },
+        underOtherKey: stats.underOtherKey,
+        openBreakers: this.guard.openIssuers(),
+      };
+    } catch (e) {
+      this.reportStoreError("health", e);
+      return { ok: false, store: { reachable: false }, keyRing, openBreakers: this.guard.openIssuers() };
+    }
+  }
+
+  private keyRingWorks(): boolean {
+    try {
+      return this.sealer.open("grant", ["health"], this.sealer.seal("grant", ["health"], "ok")) === "ok";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Re-seals everything under the current key, so an old key can be retired from the ring.
+   * `remaining` counts sealed records still under another key: it must reach 0 before the old key is
+   * dropped. Queued revocations and open sign-ins are counted too; they are not re-sealed, they drain
+   * on their own (sign-ins within 15 minutes, revocations within about a day).
+   */
+  async reseal(): Promise<{ grants: number; clients: number; remaining: number }> {
     let grants = 0;
     let clients = 0;
     let after: string | undefined;
@@ -757,7 +1133,7 @@ export class Connector {
         if (!leased) continue;
         try {
           const sealed = this.sealer.reseal("grant", this.grantFields(g.principal, app), leased.sealed);
-          if (await this.store.casUpdateGrant(g.principal, g.appId, { version: leased.version, owner }, { sealed })) grants += 1;
+          if (await this.store.casUpdateGrant(g.principal, g.appId, { version: leased.version, owner }, { sealed, updatedAt: leased.updatedAt })) grants += 1;
           else await this.store.releaseLease(g.principal, g.appId, owner);
         } catch {
           await this.store.releaseLease(g.principal, g.appId, owner);
@@ -773,9 +1149,13 @@ export class Connector {
         /* leave it: it still opens under its old key while that key is listed */
       }
     }
-    return { grants, clients };
+    const left = (await this.store.stats(this.sealer.currentKeyId)).underOtherKey;
+    return { grants, clients, remaining: left.grants + left.clients + left.revocations + left.pending };
   }
 }
+
+type RevokeItem = { endpoint: string; issuer: string; clientKey: string; refreshToken?: string; accessToken: string };
+type Queued = { id: string; item: RevokeItem };
 
 export function createConnector(config: ConnectorConfig): Connector {
   return new Connector(config);

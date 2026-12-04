@@ -27,6 +27,8 @@ export interface Sealer {
   reseal(kind: SealKind, fields: readonly string[], sealed: string): string;
   /** The ids of the keys in the ring (never the keys). */
   readonly keyIds: readonly string[];
+  /** The id new seals use. */
+  readonly currentKeyId: string;
 }
 
 /** Length-prefixed, so no choice of field values can make two different contexts produce the same bytes. */
@@ -95,5 +97,6 @@ export function createSealer(input: KeyRingInput): Sealer {
     isStale: (sealed) => sealed.split(".")[1] !== currentId,
     reseal: (kind, fields, sealed) => seal(kind, fields, open(kind, fields, sealed)),
     keyIds: [...keys.keys()],
+    currentKeyId: currentId,
   };
 }

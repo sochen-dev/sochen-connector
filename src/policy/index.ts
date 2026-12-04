@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CatalogApp } from "../catalog/schema.js";
 import { type Decision, DECISIONS, type Principal, RISKS, type Risk } from "../types.js";
+import { withTimeout } from "../util.js";
 
 /** What an MCP server says about its own tool. A server can lie, so these can only raise risk. */
 export interface ToolAnnotations {
@@ -87,9 +88,4 @@ export async function decide(input: PolicyInput, hooks: PolicyHooks = {}): Promi
   }
   if ((risk === "money" || risk === "message") && decision === "allow") decision = "ask";
   return { decision, risk };
-}
-
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout;
-  return Promise.race([p, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), ms)))]).finally(() => clearTimeout(timer));
 }

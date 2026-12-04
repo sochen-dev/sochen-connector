@@ -437,6 +437,7 @@ describe("refreshing and replacing grants", () => {
     const kept = (await env.store.getGrant(alice, "mock"))!;
     expect(kept.leaseOwner).toBeNull();
     delete env.mock.asOverrides.code_challenge_methods_supported;
+    env.now.t += 60_000; // this process waits a little before trying that grant again
     expect(env.mock.accepts((await env.connector.getAccessToken(alice, "mock")).token)).toBe(true);
     expect(env.mock.counts.refresh).toBe(1);
   });

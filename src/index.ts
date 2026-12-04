@@ -1,5 +1,7 @@
 export { createConnector, Connector } from "./connector.js";
-export type { AccessToken, CallbackOutcome, ConnectorConfig, ConnectorHooks, Limits } from "./connector.js";
+export type { AccessToken, CallbackOutcome, ConnectorConfig, ConnectorHooks, DiscoveryTuning, Health, Limits, MaintainResult } from "./connector.js";
+export type { ConnectorEvent } from "./events.js";
+export type { FailureCause, FailureKind } from "./failure.js";
 export { builtinCatalog, loadCatalog, catalogAppSchema } from "./catalog/index.js";
 export type { CatalogApp, CatalogAppInput, ToolEntry } from "./catalog/index.js";
 export { createSealer } from "./crypto/index.js";
@@ -13,7 +15,8 @@ export { createHandlers } from "./http/index.js";
 export type { Handlers, HttpOptions } from "./http/index.js";
 export { MemoryStore } from "./store/memory.js";
 export { PostgresStore } from "./store/postgres.js";
-export type { Store, GrantRecord, PendingRecord, AuditRecord } from "./store/types.js";
+export type { PostgresStoreOptions } from "./store/postgres.js";
+export type { Store, StoreStats, GrantRecord, PendingRecord, AuditRecord } from "./store/types.js";
 export type { AuditEvent, AuditType } from "./audit/index.js";
 export { AuthorizationRequiredError, ConnectorError, isConnectorError, RISKS, DECISIONS } from "./types.js";
 export type { Decision, Principal, Risk } from "./types.js";
