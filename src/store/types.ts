@@ -73,8 +73,21 @@ export interface RevocationRecord {
 
 export interface GrantPatch {
   readonly sealed?: string;
+  /** A whole number of milliseconds (or null). A fractional or out-of-range value is an error in every store. */
   readonly expiresAt?: number | null;
   readonly scopes?: readonly string[];
+  /** When the change was made, ms since epoch. Defaults to the store's own clock. */
+  readonly updatedAt?: number;
+}
+
+/** What `health()` needs from the store, counted in one round trip. */
+export interface StoreStats {
+  /** Revocations waiting in the queue, claimed or not. */
+  readonly revocationsQueued: number;
+  /** `createdAt` of the oldest queued revocation. */
+  readonly oldestRevocationAt: number | null;
+  /** Sealed records that are not under the key id asked about. */
+  readonly underOtherKey: { readonly grants: number; readonly clients: number; readonly revocations: number; readonly pending: number };
 }
 
 /**
@@ -100,7 +113,8 @@ export interface Store {
   /** Sign-ins this person started since `since` that are still open (created or started). Finished ones don't count. */
   countPendingSince(principal: Principal, since: number): Promise<number>;
   deletePendingFor(principal: Principal): Promise<number>;
-  purgeExpiredPending(now: number): Promise<number>;
+  /** Deletes up to `limit` sign-ins that expired at or before `before` (all of them when no limit is given). Returns how many. */
+  purgeExpiredPending(before: number, limit?: number): Promise<number>;
 
   getGrant(principal: Principal, appId: string): Promise<GrantRecord | undefined>;
   listGrants(principal: Principal): Promise<GrantRecord[]>;
@@ -115,7 +129,11 @@ export interface Store {
    * and the pending sign-in `writtenBy` is still "succeeded". Bumps the version, clears the lease.
    */
   casReplaceGrant(principal: Principal, appId: string, expect: { version: number; owner: string }, record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">): Promise<boolean>;
-  /** Takes the refresh/delete lease if it is free or expired. Returns the grant as it is now. */
+  /**
+   * Takes the refresh/delete lease if it is free or expired. Returns the grant as it is now. A store
+   * with its own clock (Postgres, by default) judges "expired" by that clock, not by `now`, so app
+   * servers whose clocks differ can't both think the lease is theirs.
+   */
   acquireLease(principal: Principal, appId: string, owner: string, now: number, ttlMs: number): Promise<GrantRecord | undefined>;
   releaseLease(principal: Principal, appId: string, owner: string): Promise<void>;
   /** Applies the patch if the lease is still `owner`'s and the version is unchanged; bumps the version and clears the lease. */
@@ -124,21 +142,32 @@ export interface Store {
   casDeleteGrant(principal: Principal, appId: string, expect: { owner: string; version?: number }): Promise<boolean>;
   /** Makes the access token count as expired, so the next use refreshes. */
   expireGrant(principal: Principal, appId: string): Promise<void>;
-  /** Maintenance: every grant, in key order, after the given cursor. */
+  /** Maintenance: every grant exactly once across pages, after the given cursor (the `next` of the previous page). */
   adminListGrants(after: string | undefined, limit: number): Promise<{ grants: GrantRecord[]; next?: string }>;
 
   enqueueRevocation(record: RevocationRecord): Promise<void>;
+  /** Revocations due at `now`, oldest first. Read only: it claims nothing. */
   dueRevocations(now: number, limit: number): Promise<RevocationRecord[]>;
+  /**
+   * Takes up to `limit` due revocations that nobody else has claimed, and keeps them from being
+   * handed out again for `claimMs`. Two callers at once never get the same row. Rescheduling or
+   * deleting a row ends its claim.
+   */
+  claimRevocations(now: number, limit: number, claimMs: number): Promise<RevocationRecord[]>;
+  /** Sets the next attempt and ends the claim. */
   rescheduleRevocation(id: string, attempts: number, nextAt: number): Promise<void>;
   deleteRevocation(id: string): Promise<void>;
   deleteRevocationsFor(principal: Principal): Promise<number>;
 
   appendAudit(record: AuditRecord): Promise<void>;
   listAudit(principal: Principal, limit: number): Promise<AuditRecord[]>;
-  purgeAudit(before: number): Promise<number>;
+  purgeAudit(before: number, limit?: number): Promise<number>;
 
   /** Adds one to a fixed-window counter and returns the count in the current window. */
   bumpCounter(key: string, windowMs: number, now: number): Promise<number>;
-  /** Deletes counters whose window has ended. */
-  purgeCounters(now: number): Promise<number>;
+  /** Deletes up to `limit` counters whose window has ended. */
+  purgeCounters(now: number, limit?: number): Promise<number>;
+
+  /** Counts for `health()`. `keyId` is the ring's current key. */
+  stats(keyId: string): Promise<StoreStats>;
 }

@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import type postgres from "postgres";
 import type { Principal } from "../types.js";
-import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, PendingStatus, RevocationRecord, Store } from "./types.js";
+import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, PendingStatus, RevocationRecord, Store, StoreStats } from "./types.js";
 
 type Sql = postgres.Sql;
 type Row = Record<string, any>;
@@ -57,13 +57,25 @@ const revocationOf = (r: Row): RevocationRecord => ({
   createdAt: num(r.created_at),
 });
 
+export interface PostgresStoreOptions {
+  /**
+   * Whose clock decides when a lease has run out. "database" (default): Postgres's, so app servers
+   * whose clocks differ agree. "caller": the `now` each call passes, for tests that fake time.
+   */
+  readonly clock?: "database" | "caller";
+}
+
 /**
  * Postgres through the `postgres` package. Run `migrate()` once at start-up. No method keeps a
  * transaction open across a network call: the refresh lease is a column, and every update is a
  * single compare-and-set statement.
  */
 export class PostgresStore implements Store {
-  constructor(private readonly sql: Sql) {}
+  private readonly dbClock: boolean;
+
+  constructor(private readonly sql: Sql, options: PostgresStoreOptions = {}) {
+    this.dbClock = (options.clock ?? "database") === "database";
+  }
 
   /**
    * Applies the SQL files in `migrations/` that haven't run yet, in name order. Instances starting
@@ -135,9 +147,9 @@ export class PostgresStore implements Store {
     const r = await this.sql`delete from connector_pending where principal_issuer = ${principal.issuer} and principal_id = ${principal.id} returning id`;
     return r.length;
   }
-  async purgeExpiredPending(now: number) {
-    const r = await this.sql`delete from connector_pending where expires_at <= ${now} returning id`;
-    return r.length;
+  async purgeExpiredPending(before: number, limit?: number) {
+    const r = await this.sql`delete from connector_pending where id in (select id from connector_pending where expires_at <= ${before} limit ${limit ?? null} for update skip locked)`;
+    return r.count;
   }
 
   async getGrant(p: Principal, appId: string) {
@@ -165,9 +177,10 @@ export class PostgresStore implements Store {
     return r.length === 1;
   }
   async acquireLease(p: Principal, appId: string, owner: string, now: number, ttlMs: number) {
-    const [r] = await this.sql`update connector_grants set lease_owner = ${owner}, lease_expires = ${now + ttlMs}
+    const at = this.dbClock ? this.sql`(extract(epoch from clock_timestamp()) * 1000)::bigint` : this.sql`${now}::bigint`;
+    const [r] = await this.sql`update connector_grants set lease_owner = ${owner}, lease_expires = ${at} + ${ttlMs}::bigint
       where principal_issuer = ${p.issuer} and principal_id = ${p.id} and app_id = ${appId}
-        and (lease_owner is null or lease_expires < ${now} or lease_owner = ${owner})
+        and (lease_owner is null or lease_expires < ${at} or lease_owner = ${owner})
       returning *`;
     return r ? grantOf(r) : undefined;
   }
@@ -181,7 +194,7 @@ export class PostgresStore implements Store {
         sealed = coalesce(${patch.sealed ?? null}, sealed),
         expires_at = case when ${setExpiry} then ${patch.expiresAt ?? null}::bigint else expires_at end,
         scopes = coalesce(${patch.scopes ? this.sql.array([...patch.scopes]) : null}, scopes),
-        version = version + 1, lease_owner = null, lease_expires = null, updated_at = ${Date.now()}
+        version = version + 1, lease_owner = null, lease_expires = null, updated_at = ${patch.updatedAt ?? Date.now()}
       where principal_issuer = ${p.issuer} and principal_id = ${p.id} and app_id = ${appId} and version = ${expect.version} and lease_owner = ${expect.owner}
       returning version`;
     return r.length === 1;
@@ -197,9 +210,11 @@ export class PostgresStore implements Store {
     await this.sql`update connector_grants set expires_at = 0 where principal_issuer = ${p.issuer} and principal_id = ${p.id} and app_id = ${appId}`;
   }
   async adminListGrants(after: string | undefined, limit: number) {
+    // Keyset paging on the primary key itself, so the order and the cursor can never disagree.
+    const [ci, cp, ca] = after === undefined ? [null, null, null] : (JSON.parse(after) as string[]);
     const rows = await this.sql`select * from connector_grants
-      where (${after ?? null}::text is null or json_build_array(principal_issuer, principal_id, app_id)::text > ${after ?? null}::text)
-      order by json_build_array(principal_issuer, principal_id, app_id)::text limit ${limit + 1}`;
+      where (${after === undefined} or (principal_issuer, principal_id, app_id) > (${ci}::text, ${cp}::text, ${ca}::text))
+      order by principal_issuer, principal_id, app_id limit ${limit + 1}`;
     const grants = rows.slice(0, limit).map(grantOf);
     const last = grants[grants.length - 1];
     return { grants, next: rows.length > limit && last ? JSON.stringify([last.principal.issuer, last.principal.id, last.appId]) : undefined };
@@ -212,8 +227,14 @@ export class PostgresStore implements Store {
   async dueRevocations(now: number, limit: number) {
     return (await this.sql`select * from connector_revocations where next_at <= ${now} order by next_at limit ${limit}`).map(revocationOf);
   }
+  async claimRevocations(now: number, limit: number, claimMs: number) {
+    const rows = await this.sql`update connector_revocations set claimed_until = ${now + claimMs}
+      where id in (select id from connector_revocations where next_at <= ${now} and (claimed_until is null or claimed_until < ${now}) order by next_at limit ${limit} for update skip locked)
+      returning *`;
+    return rows.map(revocationOf).sort((a, b) => a.nextAt - b.nextAt);
+  }
   async rescheduleRevocation(id: string, attempts: number, nextAt: number) {
-    await this.sql`update connector_revocations set attempts = ${attempts}, next_at = ${nextAt} where id = ${id}`;
+    await this.sql`update connector_revocations set attempts = ${attempts}, next_at = ${nextAt}, claimed_until = null where id = ${id}`;
   }
   async deleteRevocation(id: string) {
     await this.sql`delete from connector_revocations where id = ${id}`;
@@ -241,9 +262,9 @@ export class PostgresStore implements Store {
       ...(r.code ? { code: r.code } : {}),
     }));
   }
-  async purgeAudit(before: number) {
-    const r = await this.sql`delete from connector_audit where at < ${before} returning id`;
-    return r.length;
+  async purgeAudit(before: number, limit?: number) {
+    const r = await this.sql`delete from connector_audit where id in (select id from connector_audit where at < ${before} limit ${limit ?? null} for update skip locked)`;
+    return r.count;
   }
 
   async bumpCounter(key: string, windowMs: number, now: number) {
@@ -255,8 +276,19 @@ export class PostgresStore implements Store {
       returning count`;
     return num(r!.count);
   }
-  async purgeCounters(now: number) {
-    const r = await this.sql`delete from connector_counters where window_start + window_ms <= ${now} returning key`;
-    return r.length;
+  async purgeCounters(now: number, limit?: number) {
+    const r = await this.sql`delete from connector_counters where key in (select key from connector_counters where window_start + window_ms <= ${now} limit ${limit ?? null} for update skip locked)`;
+    return r.count;
+  }
+
+  async stats(keyId: string): Promise<StoreStats> {
+    const [r] = await this.sql`select
+        (select count(*) from connector_revocations) as queued,
+        (select min(created_at) from connector_revocations) as oldest,
+        (select count(*) from connector_grants where split_part(sealed, '.', 2) <> ${keyId}) as grants,
+        (select count(*) from connector_clients where split_part(sealed, '.', 2) <> ${keyId}) as clients,
+        (select count(*) from connector_revocations where split_part(sealed, '.', 2) <> ${keyId}) as revocations,
+        (select count(*) from connector_pending where split_part(sealed, '.', 2) <> ${keyId}) as pending`;
+    return { revocationsQueued: num(r!.queued), oldestRevocationAt: numOrNull(r!.oldest), underOtherKey: { grants: num(r!.grants), clients: num(r!.clients), revocations: num(r!.revocations), pending: num(r!.pending) } };
   }
 }

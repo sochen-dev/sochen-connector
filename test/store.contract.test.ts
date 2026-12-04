@@ -165,11 +165,125 @@ function contract(name: string, make: () => Promise<{ store: Store; close?: () =
       expect(await s.purgeAudit(100)).toBeGreaterThanOrEqual(1);
       expect((await s.listAudit(alice, 100)).map((a) => a.id)).not.toContain("old");
     });
+
+    it("pages through every grant exactly once, whatever the page size", async () => {
+      await ready;
+      const s = ctx.store;
+      // Same issuer, so the order is decided by the ids: 5 people, 2 apps for one of them.
+      const owners = ["pg1", "pg2", "pg3", "pg4", "pg5"].map((id): Principal => ({ issuer: "paging", id }));
+      for (const o of owners) await put(s, o, "notion");
+      await put(s, owners[2]!, "todoist");
+      for (const size of [1, 2, 4, 100]) {
+        const seen: string[] = [];
+        let after: string | undefined;
+        let pages = 0;
+        do {
+          const page = await s.adminListGrants(after, size);
+          seen.push(...page.grants.filter((g) => g.principal.issuer === "paging").map((g) => `${g.principal.id}/${g.appId}`));
+          after = page.next;
+          pages += 1;
+        } while (after && pages < 200);
+        expect([...seen].sort(), `page size ${size}`).toEqual(["pg1/notion", "pg2/notion", "pg3/notion", "pg3/todoist", "pg4/notion", "pg5/notion"]);
+      }
+    });
+
+    it("refuses times that are not whole numbers (Postgres would too)", async () => {
+      await ready;
+      const s = ctx.store;
+      const p: Principal = { issuer: "idp", id: "bigint" };
+      await put(s, p);
+      await s.acquireLease(p, "notion", "L", 1000, 15_000);
+      await expect(s.casUpdateGrant(p, "notion", { version: 1, owner: "L" }, { expiresAt: 1_700_003_600_000.4 })).rejects.toThrow();
+      await expect(s.casUpdateGrant(p, "notion", { version: 1, owner: "L" }, { expiresAt: 1e19 })).rejects.toThrow();
+      expect((await s.getGrant(p, "notion"))!.version).toBe(1); // nothing was written
+    });
+
+    it("a state hash is unique", async () => {
+      await ready;
+      const s = ctx.store;
+      await s.insertPending(pending(alice, "dup-1"));
+      await expect(s.insertPending({ ...pending(bob, "dup-2"), stateHash: "hash-dup-1" })).rejects.toThrow();
+    });
+
+    it("claims revocations: oldest first, never twice at once, and a reschedule or delete ends the claim", async () => {
+      await ready;
+      const s = ctx.store;
+      const p: Principal = { issuer: "idp", id: "claims" };
+      for (const [id, nextAt] of [["cl-late", 300], ["cl-early", 100], ["cl-mid", 200], ["cl-future", 9_999_999]] as const) {
+        await s.enqueueRevocation({ id, principal: p, appId: "notion", sealed: "x", attempts: 1, nextAt, createdAt: nextAt });
+      }
+      expect((await s.dueRevocations(500, 10)).map((r) => r.id).filter((id) => id.startsWith("cl-"))).toEqual(["cl-early", "cl-mid", "cl-late"]);
+      const [first, second] = await Promise.all([s.claimRevocations(500, 2, 60_000), s.claimRevocations(500, 10, 60_000)]);
+      const got = [...first, ...second].map((r) => r.id).filter((id) => id.startsWith("cl-"));
+      expect(got.sort()).toEqual(["cl-early", "cl-late", "cl-mid"]); // each row went to exactly one caller
+      expect((await s.claimRevocations(500, 10, 60_000)).filter((r) => r.id.startsWith("cl-"))).toEqual([]);
+      expect((await s.claimRevocations(500 + 60_001, 10, 60_000)).map((r) => r.id).filter((id) => id.startsWith("cl-")).sort()).toEqual(["cl-early", "cl-late", "cl-mid"]); // claims run out
+      await s.rescheduleRevocation("cl-early", 2, 400);
+      expect((await s.claimRevocations(500, 10, 60_000)).map((r) => r.id)).toContain("cl-early");
+      await s.deleteRevocation("cl-early");
+      expect(await s.deleteRevocationsFor(p)).toBe(3);
+    });
+
+    it("purges in batches up to a limit", async () => {
+      await ready;
+      const s = ctx.store;
+      const p: Principal = { issuer: "idp", id: "batches" };
+      await s.purgeExpiredPending(6_999_999); // what earlier cases left behind
+      await s.purgeCounters(6_999_999);
+      for (let i = 0; i < 5; i += 1) {
+        await s.appendAudit({ id: `batch-a${i}`, at: 7_000_000 + i, principal: p, type: "delete" });
+        await s.insertPending({ ...pending(p, `batch-p${i}`), expiresAt: 7_000_000 + i });
+        await s.bumpCounter(`batch-c${i}`, 1000, 7_000_000 + i);
+      }
+      expect(await s.purgeAudit(7_000_100, 2)).toBe(2);
+      expect(await s.purgeAudit(7_000_100, 2)).toBe(2);
+      expect(await s.purgeAudit(7_000_100, 2)).toBe(1);
+      expect(await s.purgeAudit(7_000_100, 2)).toBe(0);
+      expect(await s.purgeExpiredPending(7_000_100, 3)).toBe(3);
+      expect(await s.purgeExpiredPending(7_000_100, 3)).toBe(2);
+      expect(await s.purgeCounters(7_001_100, 4)).toBe(4);
+      expect(await s.purgeCounters(7_001_100, 4)).toBe(1);
+    });
+
+    it("counts the queue and the records still under another key", async () => {
+      await ready;
+      const s = ctx.store;
+      const p: Principal = { issuer: "idp", id: "stats" };
+      const before = await s.stats("k2");
+      await s.enqueueRevocation({ id: "st-1", principal: p, appId: "notion", sealed: "v1.k1.a.b.c.d", attempts: 1, nextAt: 1, createdAt: 77 });
+      await put(s, p, "notion", "v1.k1.a.b.c.d");
+      await put(s, { ...p, id: "stats2" }, "notion", "v1.k2.a.b.c.d");
+      const after = await s.stats("k2");
+      expect(after.revocationsQueued - before.revocationsQueued).toBe(1);
+      expect(after.underOtherKey.grants - before.underOtherKey.grants).toBe(1);
+      expect(after.underOtherKey.revocations - before.underOtherKey.revocations).toBe(1);
+      expect(after.oldestRevocationAt).toBeLessThanOrEqual(77);
+      await s.deleteRevocation("st-1");
+    });
   });
 }
 
 contract("MemoryStore", async () => ({ store: new MemoryStore() }));
+// These cases fake time through the `now` they pass, so Postgres is asked to trust the caller's clock here.
 contract("PostgresStore (PGlite over the Postgres wire protocol)", async () => {
-  const pg = await makePglite();
+  const pg = await makePglite({ clock: "caller" });
   return { store: pg.store, close: pg.close };
+});
+
+describe("PostgresStore lease clock", () => {
+  it("by default the database's clock decides when a lease has run out, not the caller's", async () => {
+    const pg = await makePglite();
+    try {
+      const p: Principal = { issuer: "idp", id: "clock" };
+      await put(pg.store, p);
+      expect(await pg.store.acquireLease(p, "notion", "A", 0, 15_000)).toBeDefined();
+      // An app server whose clock is far ahead still can't take a lease that is live.
+      expect(await pg.store.acquireLease(p, "notion", "B", 9_000_000_000_000, 15_000)).toBeUndefined();
+      expect((await pg.sql`select lease_expires from connector_grants`)[0]!.lease_expires).toSatisfy((v: unknown) => Math.abs(Number(v) - (Date.now() + 15_000)) < 5_000);
+      await pg.store.releaseLease(p, "notion", "A");
+      expect(await pg.store.acquireLease(p, "notion", "B", 0, 15_000)).toBeDefined();
+    } finally {
+      await pg.close();
+    }
+  });
 });

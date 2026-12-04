@@ -1,9 +1,15 @@
 import type { Principal } from "../types.js";
-import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, RevocationRecord, Store } from "./types.js";
+import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, RevocationRecord, Store, StoreStats } from "./types.js";
 
 const pk = (p: Principal, appId: string) => JSON.stringify([p.issuer, p.id, appId]);
 const pkey = (p: Principal) => JSON.stringify([p.issuer, p.id]);
 const clone = <T>(v: T): T => structuredClone(v);
+
+/** Postgres refuses a fractional or out-of-range time in a bigint column; so does this store, or tests here would pass where production fails. */
+function whole(...values: readonly (number | null | undefined)[]): void {
+  for (const v of values) if (v !== null && v !== undefined && !Number.isSafeInteger(v)) throw new Error("invalid input syntax for type bigint");
+}
+const keyId = (sealed: string) => sealed.split(".")[1];
 
 /** For tests and local work. Single process only. */
 export class MemoryStore implements Store {
@@ -11,6 +17,7 @@ export class MemoryStore implements Store {
   private pending = new Map<string, PendingRecord>();
   private grants = new Map<string, GrantRecord>();
   private revocations = new Map<string, RevocationRecord>();
+  private claims = new Map<string, number>();
   private audit: AuditRecord[] = [];
   private counters = new Map<string, { start: number; windowMs: number; count: number }>();
 
@@ -34,7 +41,9 @@ export class MemoryStore implements Store {
   }
 
   async insertPending(record: PendingRecord) {
+    whole(record.createdAt, record.expiresAt);
     if (this.pending.has(record.id)) throw new Error("duplicate pending id");
+    for (const p of this.pending.values()) if (p.stateHash === record.stateHash) throw new Error("duplicate state hash");
     this.pending.set(record.id, clone(record));
   }
   async getPending(id: string) {
@@ -68,9 +77,9 @@ export class MemoryStore implements Store {
     for (const [id, p] of this.pending) if (pkey(p.principal) === pkey(principal)) (this.pending.delete(id), (n += 1));
     return n;
   }
-  async purgeExpiredPending(now: number) {
+  async purgeExpiredPending(before: number, limit = Infinity) {
     let n = 0;
-    for (const [id, p] of this.pending) if (p.expiresAt <= now) (this.pending.delete(id), (n += 1));
+    for (const [id, p] of this.pending) if (n < limit && p.expiresAt <= before) (this.pending.delete(id), (n += 1));
     return n;
   }
 
@@ -85,6 +94,7 @@ export class MemoryStore implements Store {
     return !!p && p.status === "succeeded" && pkey(p.principal) === pkey(record.principal) && p.appId === record.appId;
   }
   async insertGrant(record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
+    whole(record.expiresAt, record.createdAt, record.updatedAt);
     const key = pk(record.principal, record.appId);
     if (this.grants.has(key) || !this.writtenByIsLive(record)) return undefined;
     const grant: GrantRecord = { ...clone(record), version: 1, leaseOwner: null, leaseExpires: null };
@@ -92,6 +102,7 @@ export class MemoryStore implements Store {
     return clone(grant);
   }
   async casReplaceGrant(principal: Principal, appId: string, expect: { version: number; owner: string }, record: Omit<GrantRecord, "version" | "leaseOwner" | "leaseExpires">) {
+    whole(record.expiresAt, record.createdAt, record.updatedAt);
     const key = pk(principal, appId);
     const g = this.grants.get(key);
     if (!g || g.version !== expect.version || g.leaseOwner !== expect.owner || !this.writtenByIsLive(record)) return false;
@@ -99,6 +110,7 @@ export class MemoryStore implements Store {
     return true;
   }
   async acquireLease(principal: Principal, appId: string, owner: string, now: number, ttlMs: number) {
+    whole(now, ttlMs);
     const key = pk(principal, appId);
     const g = this.grants.get(key);
     if (!g) return undefined;
@@ -113,6 +125,7 @@ export class MemoryStore implements Store {
     if (g && g.leaseOwner === owner) this.grants.set(key, { ...g, leaseOwner: null, leaseExpires: null });
   }
   async casUpdateGrant(principal: Principal, appId: string, expect: { version: number; owner: string }, patch: GrantPatch) {
+    whole(patch.expiresAt, patch.updatedAt);
     const key = pk(principal, appId);
     const g = this.grants.get(key);
     if (!g || g.version !== expect.version || g.leaseOwner !== expect.owner) return false;
@@ -124,7 +137,7 @@ export class MemoryStore implements Store {
       version: g.version + 1,
       leaseOwner: null,
       leaseExpires: null,
-      updatedAt: Date.now(),
+      updatedAt: patch.updatedAt ?? Date.now(),
     });
     return true;
   }
@@ -141,27 +154,47 @@ export class MemoryStore implements Store {
     if (g) this.grants.set(key, { ...g, expiresAt: 0 });
   }
   async adminListGrants(after: string | undefined, limit: number) {
-    const keys = [...this.grants.keys()].sort().filter((k) => after === undefined || k > after);
+    const tuple = (k: string) => JSON.parse(k) as string[];
+    const later = (a: string[], b: string[]) => {
+      for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i]! > b[i]!;
+      return false;
+    };
+    const cursor = after === undefined ? undefined : tuple(after);
+    const keys = [...this.grants.keys()].sort((a, b) => (later(tuple(a), tuple(b)) ? 1 : -1)).filter((k) => !cursor || later(tuple(k), cursor));
     const page = keys.slice(0, limit);
     return { grants: clone(page.map((k) => this.grants.get(k)!)), next: keys.length > limit ? page[page.length - 1] : undefined };
   }
 
   async enqueueRevocation(record: RevocationRecord) {
+    whole(record.nextAt, record.createdAt);
+    if (this.revocations.has(record.id)) throw new Error("duplicate revocation id");
     this.revocations.set(record.id, clone(record));
   }
+  private due(now: number) {
+    return [...this.revocations.values()].filter((r) => r.nextAt <= now).sort((a, b) => a.nextAt - b.nextAt);
+  }
   async dueRevocations(now: number, limit: number) {
-    return clone([...this.revocations.values()].filter((r) => r.nextAt <= now).slice(0, limit));
+    return clone(this.due(now).slice(0, limit));
+  }
+  async claimRevocations(now: number, limit: number, claimMs: number) {
+    whole(now, claimMs);
+    const rows = this.due(now).filter((r) => (this.claims.get(r.id) ?? -Infinity) < now).slice(0, limit);
+    for (const r of rows) this.claims.set(r.id, now + claimMs);
+    return clone(rows);
   }
   async rescheduleRevocation(id: string, attempts: number, nextAt: number) {
+    whole(nextAt);
     const r = this.revocations.get(id);
     if (r) this.revocations.set(id, { ...r, attempts, nextAt });
+    this.claims.delete(id);
   }
   async deleteRevocation(id: string) {
     this.revocations.delete(id);
+    this.claims.delete(id);
   }
   async deleteRevocationsFor(principal: Principal) {
     let n = 0;
-    for (const [id, r] of this.revocations) if (pkey(r.principal) === pkey(principal)) (this.revocations.delete(id), (n += 1));
+    for (const [id, r] of this.revocations) if (pkey(r.principal) === pkey(principal)) (this.revocations.delete(id), this.claims.delete(id), (n += 1));
     return n;
   }
 
@@ -171,10 +204,9 @@ export class MemoryStore implements Store {
   async listAudit(principal: Principal, limit: number) {
     return clone(this.audit.filter((a) => pkey(a.principal) === pkey(principal)).slice(-limit));
   }
-  async purgeAudit(before: number) {
-    const keep = this.audit.filter((a) => a.at >= before);
-    const n = this.audit.length - keep.length;
-    this.audit = keep;
+  async purgeAudit(before: number, limit = Infinity) {
+    let n = 0;
+    this.audit = this.audit.filter((a) => (a.at < before && n < limit ? (n += 1, false) : true));
     return n;
   }
 
@@ -187,9 +219,19 @@ export class MemoryStore implements Store {
     c.count += 1;
     return c.count;
   }
-  async purgeCounters(now: number) {
+  async purgeCounters(now: number, limit = Infinity) {
     let n = 0;
-    for (const [k, c] of this.counters) if (c.start + c.windowMs <= now) (this.counters.delete(k), (n += 1));
+    for (const [k, c] of this.counters) if (n < limit && c.start + c.windowMs <= now) (this.counters.delete(k), (n += 1));
     return n;
+  }
+
+  async stats(current: string): Promise<StoreStats> {
+    const other = (rows: Iterable<{ sealed: string }>) => [...rows].filter((r) => keyId(r.sealed) !== current).length;
+    const queued = [...this.revocations.values()];
+    return {
+      revocationsQueued: queued.length,
+      oldestRevocationAt: queued.length ? Math.min(...queued.map((r) => r.createdAt)) : null,
+      underOtherKey: { grants: other(this.grants.values()), clients: other(this.clients.values()), revocations: other(queued), pending: other(this.pending.values()) },
+    };
   }
 }
