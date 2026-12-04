@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- Outgoing requests offer hybrid post-quantum TLS key exchange first: groups `X25519MLKEM768:X25519:prime256v1:secp384r1`. Servers that only speak classical TLS still connect. The runtime is checked once; without the hybrid group the classical list is used.
+- `SafeFetchOptions.tlsGroups` (override) and `requirePostQuantumTls` on `createSafeFetch` and `createConnector` (default false): when true and the runtime lacks the group, construction fails with `post_quantum_tls_unavailable`. The negotiated group per server is not visible in Node, so there is no per-server enforcement.
+- `health().postQuantumTls`: whether this runtime can offer the hybrid group.
+- `postQuantumTlsSupported()` export.
+- `npm run catalog:check` records `postQuantumTls` per app (a handshake offering only `X25519MLKEM768` to the MCP host and the token-endpoint host).
+
+### Changed
+
+- Sealed format v2: the record key is derived with a 32-byte salt into 64 bytes, 32 for AES-256-GCM and 32 as a key commitment stored in the blob and checked in constant time before decrypting. New seals are v2; v1 blobs still open.
+- `isStale` is true for any v1 blob, so `reseal()` migrates them; `health().underOtherKey` and `reseal().remaining` count v1 records too. Queued revocations and open sign-ins are not rewritten and drain on their own. Once everything is v2 you cannot go back to 0.2.0 without losing the ability to read those records.
+- SECURITY.md has a Cryptography section.
+
 ## 0.2.0
 
 ### Added

@@ -24,6 +24,14 @@ Please don't test against other people's accounts or against the real servers in
 - Denial of service by someone who already has the host's credentials.
 - Findings that need a malicious dependency or a compromised build.
 
+## Cryptography
+
+- **What is sealed.** Tokens, client registrations, pending sign-ins and queued revocations are sealed before they reach the store. Each record uses AES-256-GCM with a key derived by HKDF-SHA-256 from a ring key and a fresh 32-byte salt. The record's context (kind, person, app, URL, issuer, key id) is bound in as length-prefixed associated data, so a blob does not open anywhere else.
+- **Key commitment (format v2, 0.3.0).** AES-GCM alone does not commit to its key: one ciphertext can be built to open under two different keys. HKDF here yields 64 bytes; 32 are the AES key and 32 are a commitment stored in the blob, which is compared in constant time before anything is decrypted. `seal` writes v2. v1 blobs from 0.2.0 still open and are counted as not current by `health()`; `reseal()` (or `maintain` upkeep you already run) rewrites grants and client registrations as v2. Queued revocations and open sign-ins are not rewritten; they drain on their own.
+- **Why storage has no post-quantum change.** Sealing is symmetric with a key the host holds; there is no public-key exchange to replace. A quantum computer running Grover's algorithm roughly halves the effective key length, which leaves about 128 bits for a 256-bit key. The weak points are the key ring itself (keep it in a secret manager and rotate it) and the database.
+- **TLS to apps (0.3.0).** Outgoing requests offer the hybrid group `X25519MLKEM768` first, then `X25519`, `prime256v1` and `secp384r1`, so traffic recorded today is not decryptable later by breaking the key exchange alone, when the server supports the hybrid group. If the server does not, the connection uses a classical group as before. This is a property of the runtime (Node 22 with OpenSSL 3.5 or newer) and of each app's server. Node does not report which group was negotiated, so the library cannot tell you per server, and `requirePostQuantumTls` only checks that this runtime can offer the group. `health().postQuantumTls` reports that runtime status. `npm run catalog:check` records whether each catalog server completes a handshake offering only the hybrid group; a TLS-intercepting proxy on the path makes that probe measure the proxy.
+- **Not covered.** The connection from your host to Postgres is the host's to secure: use `sslmode=verify-full`, and note that this library does not configure it. Signatures and certificates in TLS are still classical.
+
 ## Supported versions
 
 Only the latest 0.x release gets fixes.
