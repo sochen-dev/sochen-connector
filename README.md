@@ -2,9 +2,9 @@
 
 Lets an agent sign people into their apps and act for them, safely, using code you run yourself.
 
-It keeps a short, reviewed catalog of remote MCP servers (Notion, Todoist, TickTick, Airtable, Zomato). The agent sees all of them. When it uses one the person hasn't signed into, the person gets an in-chat sign-in link, and the turn carries on once they're done. Every call goes through an approval policy. Tokens are sealed and stored in your own database. There is no broker in between: sign-in is OAuth 2.1 straight to each app's own authorization server.
+It keeps a short, reviewed catalog of remote MCP servers (50 apps, among them Notion, Todoist, TickTick, Airtable, Zomato, Linear, Cal.com, Razorpay and Zerodha Kite). The agent sees all of them. When it uses one the person hasn't signed into, the person gets an in-chat sign-in link, and the turn carries on once they're done. Every call goes through an approval policy. Tokens are sealed and stored in your own database. There is no broker in between: sign-in is OAuth 2.1 straight to each app's own authorization server.
 
-v0.2 ships the core library, an adapter for [eve](https://eve.dev), a Postgres store, the five-app catalog and a nightly catalog health check. It does not yet have a gateway mode, a plain SDK for other frameworks, apps without MCP, or a hosted version.
+v0.2 ships the core library, an adapter for [eve](https://eve.dev), a Postgres store, the catalog (50 apps as of v0.4) and a nightly catalog health check. It does not yet have a gateway mode, a plain SDK for other frameworks, apps without MCP, or a hosted version.
 
 ## Quick start with eve
 

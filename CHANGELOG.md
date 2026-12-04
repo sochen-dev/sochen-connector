@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- The catalog now offers 45 more apps, 50 in all: Linear, Canva, Dropbox, monday.com, ClickUp, Webflow, Wix, PayPal, Stripe, Razorpay, Cloudflare Observability, Sentry, Vercel, Zapier, Intercom, Calendly, Cal.com, Granola, Netlify, Supabase, Neon, Hugging Face, Zerodha Kite, Atlassian, Gamma, Miro, Fireflies, Fathom, Ramp, Readwise, Raindrop.io, Fastmail, GitLab, Attio, Mixpanel, Amplitude, PostHog, PagerDuty, CircleCI, Prisma Postgres, Context7, DeepL, Cashfree, Mercury and Lucid.
+- Risk levels: `money` for PayPal, Stripe, Razorpay, Zerodha Kite (GTT orders), Ramp, Cashfree and Mercury; `message` for Zapier, Intercom and Fastmail; `read` for Cloudflare Observability, Mixpanel and Context7; `act` for the rest. Tools without a catalog entry still count as at least `act`.
+- Every new entry pins the issuer, resource and endpoint origins that `npm run catalog:check` found.
+
 ## 0.3.0
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "sochen-connector",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "description": "Sign people into their apps and act for them safely: a curated catalog of remote MCP servers, OAuth 2.1 sign-in, an approval policy and an audit log, with an eve adapter.",
   "license": "Apache-2.0",
