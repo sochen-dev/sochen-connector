@@ -95,11 +95,8 @@ export interface Store {
   getPending(id: string): Promise<PendingRecord | undefined>;
   getPendingFor(principal: Principal, id: string): Promise<PendingRecord | undefined>;
   getPendingByStateHash(stateHash: string): Promise<PendingRecord | undefined>;
-  /**
-   * Moves a pending sign-in from one of `from` to a new state, atomically. False when it wasn't in
-   * one of those states, or, when `expectNonceHash` is given (null for "none yet"), when its nonce differs.
-   */
-  transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }, expectNonceHash?: string | null): Promise<boolean>;
+  /** Moves a pending sign-in from one of `from` to a new state, atomically. False when it wasn't in one of those states. */
+  transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }): Promise<boolean>;
   /** Sign-ins this person started since `since` that are still open (created or started). Finished ones don't count. */
   countPendingSince(principal: Principal, since: number): Promise<number>;
   deletePendingFor(principal: Principal): Promise<number>;

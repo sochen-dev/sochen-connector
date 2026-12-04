@@ -140,11 +140,6 @@ function contract(name: string, make: () => Promise<{ store: Store; close?: () =
       expect(await s.transitionPending("t1", ["created"], { status: "started", nonceHash: "m" })).toBe(false);
       const [first, second] = await Promise.all([s.transitionPending("t1", ["started"], { status: "completing" }), s.transitionPending("t1", ["started"], { status: "completing" })]);
       expect([first, second].filter(Boolean)).toHaveLength(1);
-      // A nonce can be set only while none is set yet.
-      await s.insertPending(pending(alice, "t2"));
-      expect(await s.transitionPending("t2", ["created"], { status: "created", nonceHash: "first" }, null)).toBe(true);
-      expect(await s.transitionPending("t2", ["created"], { status: "created", nonceHash: "second" }, null)).toBe(false);
-      expect((await s.getPending("t2"))!.nonceHash).toBe("first");
       const t = (await s.getPending("t1"))!;
       expect([t.status, t.nonceHash]).toEqual(["completing", "n"]);
       expect(await s.purgeExpiredPending(20_000)).toBeGreaterThanOrEqual(1);

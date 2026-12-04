@@ -318,35 +318,19 @@ export class Connector {
   }
 
   /**
-   * The interstitial path: remember which browser was shown the page, and return the nonce to put
-   * in its form and cookie. The first browser's nonce is kept until it is used or the sign-in
-   * expires: a second visit only gets the page back if it carries that browser's cookie (a reload),
-   * so someone else opening the link later can't replace it. Undefined when the page can't be shown.
-   */
-  async rememberBrowser(pendingId: string, fresh: string, cookieNonce?: string): Promise<string | undefined> {
-    const p = await this.store.getPending(pendingId);
-    if (!p || this.now() >= p.expiresAt || p.status !== "created") return undefined;
-    if (p.nonceHash === null) {
-      return (await this.store.transitionPending(pendingId, ["created"], { status: "created", nonceHash: flow.sha256(fresh) }, null)) ? fresh : undefined;
-    }
-    return cookieNonce && flow.sha256(cookieNonce) === p.nonceHash ? cookieNonce : undefined;
-  }
-
-  /**
    * Single use: moves the sign-in to "started", binds it to this browser's nonce, and returns the
    * authorization server's URL to send the browser to. The caller has already checked the person.
-   * With `mustMatchRemembered` (the confirm page's Continue button) the sign-in also records that
-   * it was confirmed without a session, which is what lets the callback accept a browser with none.
+   * With `confirmedWithoutSession` (the confirm page's Continue button) the sign-in also records
+   * that, which lets the callback accept a browser with no session. The first call wins: the move
+   * from "created" is atomic, so a second one finds the sign-in already bound and fails.
    */
-  async startInBrowser(pendingId: string, nonce: string, opts: { mustMatchRemembered?: boolean } = {}): Promise<string> {
+  async startInBrowser(pendingId: string, nonce: string, opts: { confirmedWithoutSession?: boolean } = {}): Promise<string> {
     const p = await this.store.getPending(pendingId);
     if (!p || this.now() >= p.expiresAt || p.status !== "created") throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     if (!(await this.active(p.principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
-    const hash = flow.sha256(nonce);
-    if (opts.mustMatchRemembered && p.nonceHash !== hash) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     const payload = this.openPending(p);
-    const sealed = opts.mustMatchRemembered ? this.sealer.seal("pending", this.pendingFields(p.principal, p.appId, p.id), JSON.stringify({ ...payload, confirmedWithoutSession: true })) : undefined;
-    if (!(await this.store.transitionPending(pendingId, ["created"], { status: "started", nonceHash: hash, ...(sealed ? { sealed } : {}) }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
+    const sealed = opts.confirmedWithoutSession ? this.sealer.seal("pending", this.pendingFields(p.principal, p.appId, p.id), JSON.stringify({ ...payload, confirmedWithoutSession: true })) : undefined;
+    if (!(await this.store.transitionPending(pendingId, ["created"], { status: "started", nonceHash: flow.sha256(nonce), ...(sealed ? { sealed } : {}) }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     return payload.authorizeUrl;
   }
 

@@ -48,10 +48,9 @@ export class MemoryStore implements Store {
     for (const p of this.pending.values()) if (p.stateHash === stateHash) return clone(p);
     return undefined;
   }
-  async transitionPending(id: string, from: readonly string[], patch: { status: PendingRecord["status"]; nonceHash?: string | null; outcome?: string | null; sealed?: string }, expectNonceHash?: string | null) {
+  async transitionPending(id: string, from: readonly string[], patch: { status: PendingRecord["status"]; nonceHash?: string | null; outcome?: string | null; sealed?: string }) {
     const p = this.pending.get(id);
     if (!p || !from.includes(p.status)) return false;
-    if (expectNonceHash !== undefined && p.nonceHash !== expectNonceHash) return false;
     this.pending.set(id, {
       ...p,
       status: patch.status,

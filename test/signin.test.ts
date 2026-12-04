@@ -187,11 +187,11 @@ describe("A1: whoever is in the browser must be the person who started it", () =
     expect((await post({ body: "n=wrong", headers: { cookie } })).status).toBe(403);
     expect((await post({ body: `n=${nonce}`, headers: { cookie, origin: "https://evil.example" } })).status).toBe(403);
     expect((await post({ body: `n=${nonce}${"x".repeat(3000)}`, headers: { cookie } })).status).toBe(403); // body over the 2 KB cap
-    // Someone else opening the link later (a preview bot, say) can't replace the first browser's nonce; a reload with its cookie still works.
-    expect((await env.handlers.start(new Request(begun.startUrl))).status).toBe(400);
-    const reload = await env.handlers.start(new Request(begun.startUrl, { headers: { cookie } }));
-    expect(reload.status).toBe(200);
-    expect(await reload.text()).toContain(nonce);
+    // A link-preview bot opening the page (its own cookie jar) binds nothing: the person's visit and Continue still work.
+    const bot = await env.handlers.start(new Request(begun.startUrl));
+    expect(bot.status).toBe(200);
+    const botNonce = /name="n" value="([^"]+)"/.exec(await bot.text())![1]!;
+    expect(botNonce).not.toBe(nonce);
     const ok = await post({ body: `n=${nonce}`, headers: { cookie } });
     expect(ok.status).toBe(303);
     expect(ok.headers.get("location")).toContain(env.mock.origin);
@@ -203,6 +203,8 @@ describe("A1: whoever is in the browser must be the person who started it", () =
     const pendingId = new URL(cb.headers.get("location")!).searchParams.get("connector")!;
     const token = await env.connector.completeSignIn({ principal: alice, appId: "mock", pendingId });
     expect(env.mock.accepts(token.token)).toBe(true);
+    // First Continue wins: a second one (even with a valid cookie and nonce pair) is refused.
+    expect((await post({ body: `n=${botNonce}`, headers: { cookie: `${cookie.split("=")[0]}=${botNonce}` } })).status).toBe(400);
     // Single use.
     expect((await env.handlers.start(new Request(begun.startUrl, { headers: { "x-user": header(alice) } }))).status).toBe(400);
   });

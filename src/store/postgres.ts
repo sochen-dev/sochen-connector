@@ -116,17 +116,15 @@ export class PostgresStore implements Store {
     const [r] = await this.sql`select * from connector_pending where state_hash = ${stateHash}`;
     return r ? pendingOf(r) : undefined;
   }
-  async transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }, expectNonceHash?: string | null) {
+  async transitionPending(id: string, from: readonly PendingStatus[], patch: { status: PendingStatus; nonceHash?: string | null; outcome?: string | null; sealed?: string }) {
     const setNonce = patch.nonceHash !== undefined;
-    const checkNonce = expectNonceHash !== undefined;
     const setOutcome = patch.outcome !== undefined;
     const r = await this.sql`update connector_pending set
         status = ${patch.status},
         nonce_hash = case when ${setNonce} then ${patch.nonceHash ?? null} else nonce_hash end,
         outcome = case when ${setOutcome} then ${patch.outcome ?? null} else outcome end,
         sealed = coalesce(${patch.sealed ?? null}, sealed)
-      where id = ${id} and status = any(${this.sql.array([...from])})
-        and (${checkNonce} = false or nonce_hash is not distinct from ${expectNonceHash ?? null}::text) returning id`;
+      where id = ${id} and status = any(${this.sql.array([...from])}) returning id`;
     return r.length === 1;
   }
   async countPendingSince(principal: Principal, since: number) {

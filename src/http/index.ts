@@ -109,9 +109,8 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
       const fresh = randomBytes(32).toString("base64url");
       try {
         if (me.principal) return redirect(await connector.startInBrowser(pendingId, fresh), { "set-cookie": setCookie(fresh) });
-        // No session: the first browser to open the page keeps its nonce; a reload with its cookie gets the same one back.
-        const nonce = await connector.rememberBrowser(pendingId, fresh, cookieValue(request, cookieName));
-        if (!nonce) return errorPage();
+        // No session: nothing is stored. Every visit gets its own nonce; the one whose Continue arrives first binds the sign-in.
+        const nonce = fresh;
         let account: string;
         try {
           account = await options.describePrincipal(pending.principal);
@@ -137,7 +136,7 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const formNonce = text === null ? null : new URLSearchParams(text).get("n");
     if (!cookie || !formNonce || cookie !== formNonce) return errorPage(403);
     try {
-      return redirect(await connector.startInBrowser(pendingId, cookie, { mustMatchRemembered: true }), { "set-cookie": setCookie(cookie) });
+      return redirect(await connector.startInBrowser(pendingId, cookie, { confirmedWithoutSession: true }), { "set-cookie": setCookie(cookie) });
     } catch {
       return errorPage();
     }
