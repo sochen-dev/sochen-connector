@@ -10,6 +10,8 @@ import { connect } from "node:tls";
 import { builtinCatalog } from "../src/catalog/index.js";
 import { ConnectorError } from "../src/types.js";
 import { checkUrl, createSafeFetch, HYBRID_GROUP, postQuantumTlsSupported } from "../src/net/safe-fetch.js";
+
+const behindProxy = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy);
 import { discoverServer } from "../src/oauth/discovery.js";
 
 interface Row {
@@ -86,9 +88,12 @@ async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
         tokenEndpoint: s.tokenEndpoint,
         ...(s.registrationEndpoint ? { registrationEndpoint: s.registrationEndpoint } : {}),
       };
-      const [mcp, tokenEndpoint] = await Promise.all([supportsHybrid(app.url), supportsHybrid(s.tokenEndpoint)]);
-      row.postQuantumTlsHosts = { mcp, tokenEndpoint };
-      row.postQuantumTls = mcp && tokenEndpoint;
+      // Behind a proxy the handshake would be with the proxy, so nothing is recorded rather than a wrong answer.
+      if (!behindProxy) {
+        const [mcp, tokenEndpoint] = await Promise.all([supportsHybrid(app.url), supportsHybrid(s.tokenEndpoint)]);
+        row.postQuantumTlsHosts = { mcp, tokenEndpoint };
+        row.postQuantumTls = mcp && tokenEndpoint;
+      }
       return row;
     } catch (e) {
       last = e instanceof ConnectorError ? e.code : "error";
@@ -102,7 +107,7 @@ async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
 }
 
 if (!postQuantumTlsSupported()) console.log("note: this runtime cannot offer X25519MLKEM768, so every postQuantumTls value below is false.");
-if (process.env.HTTPS_PROXY || process.env.https_proxy) console.log("note: HTTPS_PROXY is set. If the network intercepts TLS (a proxy or gateway that re-signs certificates), the postQuantumTls probe measures that middlebox, not the server; run it from a network without one.");
+if (behindProxy) console.log("note: HTTPS_PROXY is set, so postQuantumTls is not measured (the handshake would be with the proxy, not the server). Run it from a network without one.");
 const rows: Row[] = [];
 for (const app of builtinCatalog) rows.push(await probe(app));
 const failed = rows.filter((r) => !r.ok);
@@ -111,7 +116,7 @@ await writeFile("catalog-report.json", `${JSON.stringify(report, null, 2)}\n`);
 
 for (const r of rows) {
   const d = r.details;
-  console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id.padEnd(9)} ${r.ok ? `registration=${d!.selfRegistration} iss=${d!.issParameter} revoke=${d!.revocationEndpoint} postQuantumTls=${r.postQuantumTls}` : `failure=${r.failure}`}`);
+  console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id.padEnd(9)} ${r.ok ? `registration=${d!.selfRegistration} iss=${d!.issParameter} revoke=${d!.revocationEndpoint} postQuantumTls=${r.postQuantumTls ?? "unmeasured"}` : `failure=${r.failure}`}`);
 }
 console.log(`${report.summary.ok}/${report.summary.apps} apps ok`);
 process.exit(failed.length > 0 ? 1 : 0);
