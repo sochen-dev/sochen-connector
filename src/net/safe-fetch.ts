@@ -15,6 +15,8 @@ export interface SafeFetchOptions {
   /** Tests only: allow plain http, and loopback addresses, to a local mock server. Refused when NODE_ENV is "production". */
   readonly allowInsecureLocalhost?: boolean;
   readonly timeoutMs?: number;
+  /** How long one address gets to complete its connection (TLS included) before the next address is tried. Default 3000. */
+  readonly connectTimeoutMs?: number;
   readonly maxBytes?: number;
   /** Test seam: how a host name is resolved. */
   readonly resolve?: (host: string) => Promise<readonly string[]>;
@@ -27,8 +29,25 @@ function refuse(code = "address_blocked"): never {
   throw new ConnectorError(code, REFUSED);
 }
 
-/** Throws unless `raw` is an https URL (no userinfo) whose every resolved address is public. Returns the addresses to connect to. */
-export async function checkUrl(raw: string | URL, options: SafeFetchOptions = {}): Promise<{ url: URL; addresses: string[] }> {
+/** Rejects when `p` outlasts `ms` or `signal` aborts, whichever is first. The lookup itself can't be cancelled, but nobody waits on it. */
+function within<T>(p: Promise<T>, ms: number, signal?: AbortSignal | null): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ConnectorError("timeout", "The server took too long.", true)), ms);
+    const onAbort = () => reject(new ConnectorError("aborted", "Cancelled.", true));
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    p.then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
+/**
+ * Throws unless `raw` is an https URL (no userinfo) whose every resolved address is public. Returns the
+ * addresses to connect to. The name lookup is bounded by `signal` and `timeoutMs`, not by the resolver.
+ */
+export async function checkUrl(raw: string | URL, options: SafeFetchOptions = {}, signal?: AbortSignal | null): Promise<{ url: URL; addresses: string[] }> {
   const local = options.allowInsecureLocalhost === true;
   if (local && process.env.NODE_ENV === "production") throw new ConnectorError("config_invalid", "allowInsecureLocalhost cannot be used in production.");
   let url: URL;
@@ -40,7 +59,7 @@ export async function checkUrl(raw: string | URL, options: SafeFetchOptions = {}
   if (url.username || url.password) return refuse("url_invalid");
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return refuse("url_not_https");
-  const addresses = isIP(host) ? [host] : [...(await (options.resolve ?? DEFAULT_RESOLVE)(host).catch(() => []))];
+  const addresses = isIP(host) ? [host] : [...(await within((options.resolve ?? DEFAULT_RESOLVE)(host).catch(() => []), options.timeoutMs ?? 10_000, signal))];
   if (addresses.length === 0) return refuse("dns_failed");
   // Every address must be public (or, in tests, loopback): one bad record poisons the name.
   for (const a of addresses) {
@@ -55,7 +74,7 @@ interface Hop {
   readonly body: Buffer;
 }
 
-function once(url: URL, address: string, init: { method: string; headers: Headers; body?: Buffer }, o: Required<Pick<SafeFetchOptions, "timeoutMs" | "maxBytes">>, signal?: AbortSignal | null): Promise<Hop> {
+function once(url: URL, address: string, init: { method: string; headers: Headers; body?: Buffer }, o: Required<Pick<SafeFetchOptions, "timeoutMs" | "connectTimeoutMs" | "maxBytes">>, signal?: AbortSignal | null): Promise<Hop> {
   return new Promise((resolve, reject) => {
     const secure = url.protocol === "https:";
     const headers: Record<string, string> = {};
@@ -80,7 +99,11 @@ function once(url: URL, address: string, init: { method: string; headers: Header
     const timer = setTimeout(() => fail(new ConnectorError("timeout", "The server took too long.", true)), o.timeoutMs);
     const onAbort = () => fail(new ConnectorError("aborted", "Cancelled.", true));
     signal?.addEventListener("abort", onAbort, { once: true });
+    // An address that never completes its connection (a silently dropped route) must not use up the whole time-out.
+    const connecting = setTimeout(() => fail(new ConnectorError("connect_timeout", "The server could not be reached.", true)), o.connectTimeoutMs);
+    req.on("socket", (socket) => socket.once(secure ? "secureConnect" : "connect", () => clearTimeout(connecting)));
     const done = () => {
+      clearTimeout(connecting);
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     };
@@ -144,6 +167,7 @@ async function bodyOf(init: RequestInit | undefined, headers: Headers): Promise<
  */
 export function createSafeFetch(options: SafeFetchOptions = {}): typeof fetch {
   const timeoutMs = options.timeoutMs ?? 10_000;
+  const connectTimeoutMs = options.connectTimeoutMs ?? 3_000;
   const maxBytes = options.maxBytes ?? 1_048_576;
   const maxRedirects = options.maxRedirects ?? 5;
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -154,16 +178,17 @@ export function createSafeFetch(options: SafeFetchOptions = {}): typeof fetch {
     const mayFollow = options.followRedirects === true && (method === "GET" || method === "HEAD") && !body;
     let target: string | URL = input;
     for (let hop = 0; ; hop += 1) {
-      const { url, addresses } = await checkUrl(target, options);
+      const { url, addresses } = await checkUrl(target, options, init?.signal);
       let result: Hop | undefined;
       let lastError: unknown;
       for (const address of addresses.slice(0, 3)) {
         try {
-          result = await once(url, address, { method, headers, body }, { timeoutMs, maxBytes }, init?.signal);
+          result = await once(url, address, { method, headers, body }, { timeoutMs, connectTimeoutMs, maxBytes }, init?.signal);
           break;
         } catch (e) {
           lastError = e;
-          if (e instanceof ConnectorError && e.code !== "network_error") throw e;
+          // A refused or timed-out connection moves on to the next address; anything else is final.
+          if (e instanceof ConnectorError && e.code !== "network_error" && e.code !== "connect_timeout") throw e;
         }
       }
       if (!result) throw lastError;

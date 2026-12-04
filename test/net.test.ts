@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { isBlockedAddress } from "../src/net/address.js";
 import { checkUrl, createSafeFetch } from "../src/net/safe-fetch.js";
@@ -113,5 +113,26 @@ describe("safe fetch", () => {
     });
     await expect(createSafeFetch({ allowInsecureLocalhost: true, maxBytes: 3000 })(`${origin}/big`)).rejects.toMatchObject({ code: "response_too_large" });
     await expect(createSafeFetch({ allowInsecureLocalhost: true, timeoutMs: 100 })(`${origin}/slow`)).rejects.toMatchObject({ code: "timeout" });
+  });
+
+  it("a slow name lookup ends at the caller's deadline, not the resolver's", async () => {
+    const slow = () => new Promise<string[]>((r) => setTimeout(() => r(["93.184.216.34"]), 3000));
+    const started = Date.now();
+    await expect(createSafeFetch({ resolve: slow, timeoutMs: 5000 })("https://slow-dns.example/", { signal: AbortSignal.timeout(150) })).rejects.toMatchObject({ code: "aborted" });
+    await expect(createSafeFetch({ resolve: slow, timeoutMs: 150 })("https://slow-dns.example/")).rejects.toMatchObject({ code: "timeout" });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it("an address that never completes its connection gives way to the next one", async () => {
+    let connections = 0;
+    const silent = createTcpServer(() => void (connections += 1)); // accepts, then says nothing (no TLS hello)
+    await new Promise<void>((r) => silent.listen(0, "0.0.0.0", r));
+    const port = (silent.address() as AddressInfo).port;
+    const started = Date.now();
+    const f = createSafeFetch({ allowInsecureLocalhost: true, resolve: async () => ["127.0.0.1", "127.0.0.2"], connectTimeoutMs: 150, timeoutMs: 5000 });
+    await expect(f(`https://silent.example:${port}/`)).rejects.toMatchObject({ code: "connect_timeout" });
+    expect(connections).toBe(2); // both addresses were tried
+    expect(Date.now() - started).toBeLessThan(2000); // not the 5 s response time-out, twice
+    silent.close();
   });
 });
