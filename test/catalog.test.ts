@@ -17,6 +17,7 @@ describe("catalog", () => {
     expect(() => loadCatalog([{ ...base, url: "http://x.example/mcp" }])).toThrow();
     expect(() => loadCatalog([{ ...base, url: "https://u:p@x.example/mcp" }])).toThrow();
     expect(() => loadCatalog([{ ...base, id: "Bad_Id" }])).toThrow();
+    expect(() => loadCatalog([{ ...base, id: "1app" }])).toThrow(); // eve connection names start with a letter
     expect(() => loadCatalog([{ ...base, extra: 1 } as never])).toThrow();
     expect(() => loadCatalog([{ ...base, description: "a\u0000b" }])).toThrow();
     expect(() => loadCatalog([{ ...base, icon: "https://elsewhere.example/i.png" }])).toThrow();

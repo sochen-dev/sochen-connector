@@ -33,7 +33,8 @@ export function createCatalogSchema(allowLocal = false) {
   const httpsUrl = urlOf(allowLocal);
   return z
   .object({
-    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, "[a-z0-9-], at most 32 characters"),
+    /** eve's connection-name rule: lowercase letters, digits and dashes, starting with a letter. We allow 32 characters. */
+    id: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "lowercase letters, digits and dashes, starting with a letter, at most 32 characters"),
     name: text(60),
     /** The MCP server, a literal string (never looked up at build or run time). */
     url: httpsUrl,
