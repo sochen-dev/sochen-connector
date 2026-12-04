@@ -1,0 +1,44 @@
+# Changelog
+
+## 0.2.0
+
+### Added
+
+- `onEvent` option: typed events for refresh failures (with the class of cause), revocation outcomes, circuit-breaker changes and store errors. No tokens, codes, secrets or person ids.
+- `connector.health()`: store reachability, key-ring status, revocation queue depth and age, records still under a non-current key, open breakers.
+- `connector.maintain({ budgetMs })`: revocation retries and purges in one call, safe to run from several instances or overlapping cron runs.
+- `connector.resetClient(appId)`: makes the next sign-in register this host again.
+- A 60 second discovery cache and a per-issuer circuit breaker (`discovery` option).
+- `PostgresStore` option `clock` (`"database"` by default, `"caller"` for tests that fake time).
+- Migration `003_revocation_claims.sql` (adds `connector_revocations.claimed_until`). Run `store.migrate()` as usual.
+- One store test suite (`test/store.contract.test.ts`) that runs the same cases against `MemoryStore` and `PostgresStore`.
+
+### Changed
+
+- Money and message tool calls are denied when the decision cannot be written to the audit log.
+- A failed refresh is not repeated by every caller: callers in one process share a single attempt, and that grant is left alone for 2 seconds, doubling to 5 minutes (or the server's `Retry-After`).
+- The write that saves a refreshed token is retried; if the store stays down the caller still receives the new token.
+- A revocation is queued before its grant is deleted. `disconnect()` now throws and leaves the grant in place if the queue cannot be written. Tokens are then revoked straight away with a 3 second budget (both at once), and the queue row is removed on success. Queued rows are retried up to 10 times over about a day. A server that answers 400 for the access token (it doesn't revoke those) no longer counts as a failure once the refresh token is revoked.
+- `deleteAllForPrincipal()` carries on past an app that fails and throws `delete_incomplete` at the end (and then does not audit `account_deleted`); run it again to finish.
+- The browser callback always sends the browser back to eve, even when the store fails after tokens were issued; the tokens are revoked.
+- A code exchange answered `invalid_client` marks the shared registration dead, so the next sign-in registers again.
+- `expires_in` is taken as a whole number of seconds, at most ten years. A token is renewed early by a fifth of its lifetime, at most 60 seconds (was a flat 60).
+- `/start` answers 503 (with the page's security headers) on a store error instead of rejecting; only a bad link is a 400.
+- `isActive`, `onConnected`, `resolvePrincipal` and `describePrincipal` are time-boxed (2 to 5 seconds), as is each audit write (3 seconds). The refresh's registration lookup is covered by the refresh deadline.
+- Lease expiry is judged by the database's clock on Postgres.
+- Outgoing requests: a name lookup is bounded by the caller's deadline; each address gets 3 seconds to connect (`connectTimeoutMs`) before the next is tried.
+- Purges delete in batches of 1000. Expired sign-ins are kept for 2 minutes after they expire, so a callback that arrived just in time can finish.
+- `reseal()` also returns `remaining`, the number of sealed records still under another key.
+- `MemoryStore` refuses fractional or out-of-range times and a repeated state hash, as Postgres does.
+
+### Fixed
+
+- `reseal()` on Postgres stopped after the first page of grants when people shared an issuer, which made retiring the old key destroy the rest.
+
+### For authors of custom stores
+
+The `Store` interface gained `claimRevocations(now, limit, claimMs)` and `stats(keyId)`; `purgeExpiredPending`, `purgeAudit` and `purgeCounters` take an optional batch `limit`; `GrantPatch` takes an optional `updatedAt`. `adminListGrants` must return every grant exactly once across pages. `Sealer` gained `currentKeyId`.
+
+## 0.1.0
+
+First release.
