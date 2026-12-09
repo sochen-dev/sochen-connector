@@ -75,6 +75,7 @@ export function validateApiApp(input: ApiAppInput, allowLocal: boolean): ApiApp 
     if (typeof t.description !== "string" || t.description.length < 10 || t.description.length > 600 || !noControl(t.description)) bad(id, `${where}: description is 10 to 600 characters`);
     if (!RISKS.includes(t.risk)) bad(id, `${where}: risk is read, act, money or message`);
     if (typeof t.request !== "function") bad(id, `${where}: request must be a function`);
+    if (t.next !== undefined && typeof t.next !== "function") bad(id, `${where}: next must be a function`);
     if (t.shape !== undefined && typeof t.shape !== "function") bad(id, `${where}: shape must be a function`);
     if (t.scopes !== undefined && (!Array.isArray(t.scopes) || t.scopes.length === 0 || (auth.type === "oauth2" && !t.scopes.every((s) => auth.scopes.includes(s))))) bad(id, `${where}: scopes must be a non-empty subset of the app's scopes`);
     try {

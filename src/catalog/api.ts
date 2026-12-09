@@ -19,8 +19,10 @@ export interface ApiRequest {
   readonly body?: unknown;
   /** Sent as is, with its own content type (multipart uploads). Not together with `body`. */
   readonly raw?: { readonly contentType: string; readonly data: string };
-  /** Only `range` is accepted. */
+  /** Only `range` and `prefer` are accepted. */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Whatever the response shaper should also see (for instance a name read by an earlier request). Never sent. */
+  readonly carry?: unknown;
 }
 
 export interface ShapeContext<I> {
@@ -28,6 +30,8 @@ export interface ShapeContext<I> {
   readonly status: number;
   /** The response's content type, lower-cased, without parameters. */
   readonly contentType: string;
+  /** The `carry` of the request that produced this answer. */
+  readonly carry?: unknown;
 }
 
 /** One tool of an API app. Written for this library: names, wording and schemas are our own. */
@@ -43,6 +47,12 @@ export interface ApiTool<I = any> {
   /** The tool needs one of these granted scopes. When the person's grant has none of them the tool is not offered. Omit when the app's scopes all suffice. */
   readonly scopes?: readonly string[];
   readonly request: (input: I) => ApiRequest;
+  /**
+   * A second request built from the first one's answer, for tools that must look before they write (reply to
+   * a message, move a file). It goes through the same origin pinning, token and policy as the first, which
+   * is not a separate call: the person approved the tool once. Throw a ConnectorError to stop with that code.
+   */
+  readonly next?: (firstAnswer: unknown, input: I) => ApiRequest;
   /** Trims the provider's answer to what an agent needs. Receives parsed JSON, or text for non-JSON answers. */
   readonly shape?: (body: unknown, ctx: ShapeContext<I>) => unknown;
   /** One line for the approval page, in plain words ("Send an email to a@b.example"). Shown to the person, never logged. */
