@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, timingSafeEqua
 import { ConnectorError } from "../types.js";
 
 /** What a sealed blob holds. A blob of one kind never opens as another. */
-export type SealKind = "grant" | "pending" | "client" | "revocation";
+export type SealKind = "grant" | "pending" | "client" | "revocation" | "approval" | "personal_client";
 
 /** `{ current: "k2", keys: { k1: "<base64 of 32 bytes>", k2: "..." } }`. New seals use `current`; every listed key still opens. */
 export interface KeyRingInput {

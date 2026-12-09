@@ -59,6 +59,11 @@ export function toolFingerprint(tool: { name: string; description?: string; inpu
  */
 export function effectiveRisk(input: PolicyInput): Risk {
   const { app, toolName, annotations, fingerprint } = input;
+  if (app.kind === "api") {
+    // An API app's tools carry their own risk, fixed in the catalog. A name that isn't one of them counts as at least "act".
+    const tool = app.tools.find((t) => t.name === toolName);
+    return tool ? tool.risk : maxRisk("act", app.risk);
+  }
   const entry = Object.hasOwn(app.tools ?? {}, toolName) ? app.tools![toolName] : undefined;
   let risk: Risk;
   if (entry === undefined) risk = maxRisk("act", app.risk);

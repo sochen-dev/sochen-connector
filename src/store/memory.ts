@@ -1,5 +1,5 @@
 import type { Principal } from "../types.js";
-import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, RevocationRecord, Store, StoreStats } from "./types.js";
+import type { ApprovalRecord, ApprovalStatus, PersonalClientRecord, AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, RevocationRecord, Store, StoreStats } from "./types.js";
 
 const pk = (p: Principal, appId: string) => JSON.stringify([p.issuer, p.id, appId]);
 const pkey = (p: Principal) => JSON.stringify([p.issuer, p.id]);
@@ -18,6 +18,8 @@ export class MemoryStore implements Store {
   private grants = new Map<string, GrantRecord>();
   private revocations = new Map<string, RevocationRecord>();
   private claims = new Map<string, number>();
+  private approvals = new Map<string, ApprovalRecord>();
+  private personal = new Map<string, PersonalClientRecord>();
   private audit: AuditRecord[] = [];
   private counters = new Map<string, { start: number; windowMs: number; count: number }>();
 
@@ -198,6 +200,66 @@ export class MemoryStore implements Store {
     return n;
   }
 
+  async insertApproval(record: ApprovalRecord) {
+    whole(record.createdAt, record.expiresAt);
+    if (this.approvals.has(record.id)) throw new Error("duplicate approval id");
+    this.approvals.set(record.id, clone(record));
+  }
+  async getApproval(principal: Principal, id: string) {
+    const a = this.approvals.get(id);
+    return a && pkey(a.principal) === pkey(principal) ? clone(a) : undefined;
+  }
+  async transitionApproval(principal: Principal, id: string, from: readonly ApprovalStatus[], to: ApprovalStatus, now: number) {
+    whole(now);
+    const a = this.approvals.get(id);
+    if (!a || pkey(a.principal) !== pkey(principal) || !from.includes(a.status) || a.expiresAt <= now) return false;
+    this.approvals.set(id, { ...a, status: to });
+    return true;
+  }
+  async countApprovalsSince(principal: Principal, since: number) {
+    return [...this.approvals.values()].filter((a) => pkey(a.principal) === pkey(principal) && a.createdAt >= since).length;
+  }
+  async deleteApprovalsFor(principal: Principal) {
+    let n = 0;
+    for (const [id, a] of this.approvals) if (pkey(a.principal) === pkey(principal)) (this.approvals.delete(id), (n += 1));
+    return n;
+  }
+  async purgeApprovals(before: number, limit = Infinity) {
+    let n = 0;
+    for (const [id, a] of this.approvals) if (n < limit && a.expiresAt <= before) (this.approvals.delete(id), (n += 1));
+    return n;
+  }
+
+  private pc = (p: Principal, provider: string) => JSON.stringify([p.issuer, p.id, provider]);
+  async getPersonalClient(principal: Principal, provider: string) {
+    return clone(this.personal.get(this.pc(principal, provider)));
+  }
+  async putPersonalClient(record: PersonalClientRecord) {
+    whole(record.createdAt, record.updatedAt);
+    this.personal.set(this.pc(record.principal, record.provider), clone(record));
+  }
+  async updatePersonalClientSealed(principal: Principal, provider: string, expected: string, sealed: string) {
+    const k = this.pc(principal, provider);
+    const r = this.personal.get(k);
+    if (!r || r.sealed !== expected) return false;
+    this.personal.set(k, { ...r, sealed });
+    return true;
+  }
+  async deletePersonalClient(principal: Principal, provider: string) {
+    return this.personal.delete(this.pc(principal, provider));
+  }
+  async listPersonalClients(principal: Principal) {
+    return clone([...this.personal.values()].filter((r) => pkey(r.principal) === pkey(principal)));
+  }
+  async deletePersonalClientsFor(principal: Principal) {
+    let n = 0;
+    for (const [k, r] of this.personal) if (pkey(r.principal) === pkey(principal)) (this.personal.delete(k), (n += 1));
+    return n;
+  }
+  async adminListPersonalClients() {
+    return clone([...this.personal.values()]);
+  }
+
   async appendAudit(record: AuditRecord) {
     this.audit.push(clone(record));
   }
@@ -231,7 +293,7 @@ export class MemoryStore implements Store {
     return {
       revocationsQueued: queued.length,
       oldestRevocationAt: queued.length ? Math.min(...queued.map((r) => r.createdAt)) : null,
-      underOtherKey: { grants: other(this.grants.values()), clients: other(this.clients.values()), revocations: other(queued), pending: other(this.pending.values()) },
+      underOtherKey: { grants: other(this.grants.values()), clients: other(this.clients.values()), revocations: other(queued), pending: other(this.pending.values()), approvals: other(this.approvals.values()), personalClients: other(this.personal.values()) },
     };
   }
 }

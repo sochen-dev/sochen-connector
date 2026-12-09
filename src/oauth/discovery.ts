@@ -1,6 +1,6 @@
 import { discoverAuthorizationServerMetadata, discoverOAuthProtectedResourceMetadata } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { AuthorizationServerMetadata } from "@modelcontextprotocol/sdk/shared/auth.js";
-import type { CatalogApp } from "../catalog/schema.js";
+import type { McpApp } from "../catalog/schema.js";
 import { ConnectorError } from "../types.js";
 import type { ValidatedServer } from "./types.js";
 
@@ -24,7 +24,7 @@ export function canonicalUrl(raw: string): string {
 }
 
 /** The URL the grant is for: what the catalog says the resource is, as a URL object for the SDK. */
-export function resourceOf(app: CatalogApp): string {
+export function resourceOf(app: McpApp): string {
   return app.resource ?? app.url;
 }
 
@@ -47,7 +47,7 @@ function acceptable(raw: string, opts: DiscoveryOptions): URL {
  * - every endpoint is https and on the issuer's origin (or an origin the catalog lists);
  * - PKCE S256 is advertised.
  */
-export async function discoverServer(app: CatalogApp, opts: DiscoveryOptions): Promise<ValidatedServer> {
+export async function discoverServer(app: McpApp, opts: DiscoveryOptions): Promise<ValidatedServer> {
   let resource;
   try {
     resource = await discoverOAuthProtectedResourceMetadata(app.url, undefined, opts.fetch);

@@ -1,4 +1,4 @@
-import type { CatalogApp } from "../catalog/schema.js";
+import type { McpApp } from "../catalog/schema.js";
 import type { EventSink } from "../events.js";
 import { spyFetch, Unavailable } from "../failure.js";
 import { discoverServer } from "./discovery.js";
@@ -37,7 +37,7 @@ export class DiscoveryGuard {
     this.cooldown = o.breakerCooldownMs ?? 30_000;
   }
 
-  async discover(app: CatalogApp, fetchFn: typeof fetch): Promise<ValidatedServer> {
+  async discover(app: McpApp, fetchFn: typeof fetch): Promise<ValidatedServer> {
     const now = this.o.now();
     const key = `${app.id}\n${app.url}\n${app.issuer}`;
     const hit = this.cache.get(key);

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CatalogAppInput } from "../src/catalog/schema.js";
+import type { CatalogAppInput, McpApp } from "../src/catalog/schema.js";
 import type { ConnectorEvent } from "../src/events.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { Store } from "../src/store/types.js";
@@ -54,7 +54,7 @@ describe("approvals and the audit trail", () => {
     const store = new MemoryStore();
     const ev = events();
     env = await makeEnv({ store, config: { onEvent: ev.onEvent } });
-    const app = env.connector.app("mock");
+    const app = env.connector.mcpApp("mock");
     failing(store, "appendAudit");
     const decide = (risk: "read" | "act" | "money" | "message") =>
       env.connector.decide({ principal: alice, app: { ...app, risk, tools: { t: risk } }, toolName: "t" });

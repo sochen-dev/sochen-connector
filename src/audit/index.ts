@@ -17,7 +17,12 @@ export type AuditType =
   | "revoke_failed"
   | "delete"
   | "account_deleted"
-  | "tool_decision";
+  | "tool_decision"
+  | "tool_call"
+  | "approval_requested"
+  | "approval_decided"
+  | "client_saved"
+  | "client_deleted";
 
 export interface AuditEvent {
   readonly type: AuditType;

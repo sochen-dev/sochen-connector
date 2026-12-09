@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import type postgres from "postgres";
 import type { Principal } from "../types.js";
-import type { AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, PendingStatus, RevocationRecord, Store, StoreStats } from "./types.js";
+import type { ApprovalRecord, ApprovalStatus, PersonalClientRecord, AuditRecord, ClientRecord, GrantPatch, GrantRecord, PendingRecord, PendingStatus, RevocationRecord, Store, StoreStats } from "./types.js";
 
 type Sql = postgres.Sql;
 type Row = Record<string, any>;
@@ -44,6 +44,27 @@ function pendingOf(r: Row): PendingRecord {
     expiresAt: num(r.expires_at),
   };
 }
+
+const approvalOf = (r: Row): ApprovalRecord => ({
+  id: r.id,
+  principal: { issuer: r.principal_issuer, id: r.principal_id },
+  appId: r.app_id,
+  tool: r.tool,
+  risk: r.risk,
+  sealed: r.sealed,
+  status: r.status,
+  createdAt: num(r.created_at),
+  expiresAt: num(r.expires_at),
+});
+
+const personalOf = (r: Row): PersonalClientRecord => ({
+  principal: { issuer: r.principal_issuer, id: r.principal_id },
+  provider: r.provider,
+  sealed: r.sealed,
+  fingerprint: r.fingerprint,
+  createdAt: num(r.created_at),
+  updatedAt: num(r.updated_at),
+});
 
 const clientOf = (r: Row): ClientRecord => ({ key: r.key, issuer: r.issuer, redirectUri: r.redirect_uri, sealed: r.sealed, createdAt: num(r.created_at) });
 
@@ -244,6 +265,61 @@ export class PostgresStore implements Store {
     return r.length;
   }
 
+  async insertApproval(a: ApprovalRecord) {
+    await this.sql`insert into connector_approvals (id, principal_issuer, principal_id, app_id, tool, risk, sealed, status, created_at, expires_at)
+      values (${a.id}, ${a.principal.issuer}, ${a.principal.id}, ${a.appId}, ${a.tool}, ${a.risk}, ${a.sealed}, ${a.status}, ${a.createdAt}, ${a.expiresAt})`;
+  }
+  async getApproval(p: Principal, id: string) {
+    const [r] = await this.sql`select * from connector_approvals where id = ${id} and principal_issuer = ${p.issuer} and principal_id = ${p.id}`;
+    return r ? approvalOf(r) : undefined;
+  }
+  async transitionApproval(p: Principal, id: string, from: readonly ApprovalStatus[], to: ApprovalStatus, now: number) {
+    const r = await this.sql`update connector_approvals set status = ${to}
+      where id = ${id} and principal_issuer = ${p.issuer} and principal_id = ${p.id} and status = any(${this.sql.array([...from])}) and expires_at > ${now} returning id`;
+    return r.length === 1;
+  }
+  async countApprovalsSince(p: Principal, since: number) {
+    const [r] = await this.sql`select count(*)::int as n from connector_approvals where principal_issuer = ${p.issuer} and principal_id = ${p.id} and created_at >= ${since}`;
+    return num(r!.n);
+  }
+  async deleteApprovalsFor(p: Principal) {
+    const r = await this.sql`delete from connector_approvals where principal_issuer = ${p.issuer} and principal_id = ${p.id} returning id`;
+    return r.length;
+  }
+  async purgeApprovals(before: number, limit?: number) {
+    const r = await this.sql`delete from connector_approvals where id in (select id from connector_approvals where expires_at <= ${before} limit ${limit ?? null} for update skip locked)`;
+    return r.count;
+  }
+
+  async getPersonalClient(p: Principal, provider: string) {
+    const [r] = await this.sql`select * from connector_personal_clients where principal_issuer = ${p.issuer} and principal_id = ${p.id} and provider = ${provider}`;
+    return r ? personalOf(r) : undefined;
+  }
+  async putPersonalClient(c: PersonalClientRecord) {
+    await this.sql`insert into connector_personal_clients (principal_issuer, principal_id, provider, sealed, fingerprint, created_at, updated_at)
+      values (${c.principal.issuer}, ${c.principal.id}, ${c.provider}, ${c.sealed}, ${c.fingerprint}, ${c.createdAt}, ${c.updatedAt})
+      on conflict (principal_issuer, principal_id, provider) do update set sealed = excluded.sealed, fingerprint = excluded.fingerprint, updated_at = excluded.updated_at`;
+  }
+  async updatePersonalClientSealed(p: Principal, provider: string, expected: string, sealed: string) {
+    const r = await this.sql`update connector_personal_clients set sealed = ${sealed}
+      where principal_issuer = ${p.issuer} and principal_id = ${p.id} and provider = ${provider} and sealed = ${expected} returning provider`;
+    return r.length === 1;
+  }
+  async deletePersonalClient(p: Principal, provider: string) {
+    const r = await this.sql`delete from connector_personal_clients where principal_issuer = ${p.issuer} and principal_id = ${p.id} and provider = ${provider} returning provider`;
+    return r.length === 1;
+  }
+  async listPersonalClients(p: Principal) {
+    return (await this.sql`select * from connector_personal_clients where principal_issuer = ${p.issuer} and principal_id = ${p.id} order by provider`).map(personalOf);
+  }
+  async deletePersonalClientsFor(p: Principal) {
+    const r = await this.sql`delete from connector_personal_clients where principal_issuer = ${p.issuer} and principal_id = ${p.id} returning provider`;
+    return r.length;
+  }
+  async adminListPersonalClients() {
+    return (await this.sql`select * from connector_personal_clients`).map(personalOf);
+  }
+
   async appendAudit(a: AuditRecord) {
     await this.sql`insert into connector_audit (id, at, principal_issuer, principal_id, type, app_id, tool, risk, decision, code)
       values (${a.id}, ${a.at}, ${a.principal.issuer}, ${a.principal.id}, ${a.type}, ${a.appId ?? null}, ${a.tool ?? null}, ${a.risk ?? null}, ${a.decision ?? null}, ${a.code ?? null})`;
@@ -288,7 +364,9 @@ export class PostgresStore implements Store {
         (select count(*) from connector_grants where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as grants,
         (select count(*) from connector_clients where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as clients,
         (select count(*) from connector_revocations where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as revocations,
-        (select count(*) from connector_pending where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as pending`;
-    return { revocationsQueued: num(r!.queued), oldestRevocationAt: numOrNull(r!.oldest), underOtherKey: { grants: num(r!.grants), clients: num(r!.clients), revocations: num(r!.revocations), pending: num(r!.pending) } };
+        (select count(*) from connector_pending where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as pending,
+        (select count(*) from connector_approvals where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as approvals,
+        (select count(*) from connector_personal_clients where (split_part(sealed, '.', 2) <> ${keyId} or sealed like 'v1.%')) as personal`;
+    return { revocationsQueued: num(r!.queued), oldestRevocationAt: numOrNull(r!.oldest), underOtherKey: { grants: num(r!.grants), clients: num(r!.clients), revocations: num(r!.revocations), pending: num(r!.pending), approvals: num(r!.approvals), personalClients: num(r!.personal) } };
   }
 }

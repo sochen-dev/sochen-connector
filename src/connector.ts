@@ -2,15 +2,19 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { OAuthClientInformationMixed } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { AuditWriter, type AuditEvent } from "./audit/index.js";
 import { builtinCatalog, loadCatalog } from "./catalog/index.js";
-import type { CatalogApp, CatalogAppInput } from "./catalog/schema.js";
+import type { AnyCatalogInput } from "./catalog/load.js";
+import type { ApiApp } from "./catalog/api.js";
+import type { CatalogApp, McpApp } from "./catalog/schema.js";
 import { createSealer, type KeyRingInput, type Sealer } from "./crypto/index.js";
 import { createSafeFetch, postQuantumTlsSupported } from "./net/safe-fetch.js";
+import * as api from "./oauth/api.js";
 import { drifted, resourceOf } from "./oauth/discovery.js";
 import * as flow from "./oauth/flow.js";
 import { DiscoveryGuard } from "./oauth/guard.js";
 import type { GrantPayload, PendingPayload } from "./oauth/types.js";
 import { decide as decidePolicy, type PolicyHooks, type PolicyInput, type PolicyResult } from "./policy/index.js";
 import type { ConnectorEvent } from "./events.js";
+import type { Kit } from "./kit.js";
 import { type FailureCause, Unavailable } from "./failure.js";
 import type { ClientRecord, GrantRecord, PendingRecord, Store, StoreStats } from "./store/types.js";
 import { assertPrincipal, AuthorizationRequiredError, ConnectorError, type Principal, samePrincipal } from "./types.js";
@@ -34,6 +38,12 @@ export interface Limits {
   readonly registrationsPerIssuerPerHour?: number;
   /** Client registrations one person may cause per hour. Default 5. */
   readonly registrationsPerPrincipalPerHour?: number;
+  /** API calls one person may make per minute, across apps. Default 120. */
+  readonly apiCallsPerPrincipalPerMinute?: number;
+  /** Approval requests one person may cause per hour. Default 60. */
+  readonly approvalsPerPrincipalPerHour?: number;
+  /** Times one person may save or delete their own OAuth client per hour. Default 20. */
+  readonly clientChangesPerPrincipalPerHour?: number;
 }
 
 export interface ConnectorConfig {
@@ -47,7 +57,24 @@ export interface ConnectorConfig {
   /** Throw at construction when this runtime cannot offer hybrid post-quantum TLS on outgoing requests. Default false: fall back to classical TLS. */
   readonly requirePostQuantumTls?: boolean;
   readonly store: Store;
-  readonly catalog?: readonly CatalogApp[] | readonly CatalogAppInput[];
+  readonly catalog?: readonly CatalogApp[] | readonly AnyCatalogInput[];
+  /**
+   * OAuth clients the host registered with each provider, by provider name ("google", "microsoft", "slack").
+   * The secret stays in memory: it is never stored, logged or put in an event. An API app whose provider has
+   * no client here (and no personal one) is listed as needing setup, not offered.
+   */
+  readonly clients?: Readonly<Record<string, { readonly id: string; readonly secret?: string }>>;
+  /**
+   * Whether people may bring their own OAuth client for a provider (for example their own Google Cloud
+   * project), saved on the connector's own page. true (default): any provider; false: none; a list: only those.
+   */
+  readonly allowPersonalClients?: boolean | readonly string[];
+  /** Default "/api/connector/client". */
+  readonly clientPath?: string;
+  /** Default "/api/connector/approve". The page for one approval is `<approvePath>/<id>`. */
+  readonly approvePath?: string;
+  /** Default "/api/connector/connect". `<connectPath>?app=<id>` signs the person in to an app. */
+  readonly connectPath?: string;
   readonly hooks?: ConnectorHooks;
   readonly client?: Partial<flow.ClientIdentity>;
   readonly limits?: Limits;
@@ -89,11 +116,13 @@ export interface Health {
   readonly underOtherKey?: StoreStats["underOtherKey"];
   /** Issuers whose circuit breaker is open or half-open. */
   readonly openBreakers: readonly string[];
+  /** API apps whose provider has no host client configured. People may still bring their own where that is allowed. */
+  readonly apiAppsWithoutHostClient: readonly string[];
 }
 
 export interface MaintainResult {
   readonly revocations: { done: number; retried: number; gaveUp: number };
-  readonly purged: { pending: number; audit: number; counters: number };
+  readonly purged: { pending: number; audit: number; counters: number; approvals: number };
   /** False when the time budget ran out before everything due was done; the next call carries on. */
   readonly complete: boolean;
 }
@@ -103,7 +132,12 @@ export interface AccessToken {
   readonly expiresAt?: number;
 }
 
-export type CallbackOutcome = { readonly kind: "redirect"; readonly location: string } | { readonly kind: "error" };
+export type CallbackOutcome =
+  | { readonly kind: "redirect"; readonly location: string }
+  /** The sign-in finished and there was no host page to return to: show a plain "connected" page. */
+  | { readonly kind: "connected"; readonly appName: string }
+  | { readonly kind: "failed" }
+  | { readonly kind: "error" };
 
 const PENDING_TTL_MS = 15 * 60_000;
 const LEASE_MS = 15_000;
@@ -150,6 +184,9 @@ export class Connector {
   readonly callbackPath: string;
   readonly baseOrigin: string;
   readonly allowInsecureLocalhost: boolean;
+  readonly clientPath: string;
+  readonly approvePath: string;
+  readonly connectPath: string;
 
   private readonly store: Store;
   private readonly sealer: Sealer;
@@ -160,6 +197,12 @@ export class Connector {
   private readonly identity: flow.ClientIdentity;
   private readonly discoveryFetch: typeof fetch;
   private readonly strictFetch: typeof fetch;
+  /** @internal The fetch API tools go out through: public https only, no redirects, a response-size cap. */
+  readonly apiFetch: typeof fetch;
+  private readonly hostClients = new Map<string, api.OAuthClient>();
+  private readonly personalAllowed: (provider: string) => boolean;
+  /** @internal What the SDK and the pages are built from. Not a stable interface. */
+  readonly kit: Kit;
   private readonly baseUrl: string;
   private readonly retentionDays: number;
   private readonly serial = new Map<string, Promise<unknown>>();
@@ -184,7 +227,10 @@ export class Connector {
     this.baseUrl = base.origin;
     this.callbackPath = config.callbackPath ?? "/api/connector/callback";
     this.startPath = config.startPath ?? "/api/connector/start";
-    for (const p of [this.callbackPath, this.startPath]) if (!p.startsWith("/") || p.includes("?") || p.includes("#")) throw new ConnectorError("config_invalid", "Paths must start with / and have no query.");
+    this.clientPath = config.clientPath ?? "/api/connector/client";
+    this.approvePath = config.approvePath ?? "/api/connector/approve";
+    this.connectPath = config.connectPath ?? "/api/connector/connect";
+    for (const p of [this.callbackPath, this.startPath, this.clientPath, this.approvePath, this.connectPath]) if (!p.startsWith("/") || p.includes("?") || p.includes("#")) throw new ConnectorError("config_invalid", "Paths must start with / and have no query.");
     this.redirectUri = `${this.baseUrl}${this.callbackPath}`;
     this.store = config.store;
     this.sealer = createSealer(config.keys);
@@ -199,13 +245,23 @@ export class Connector {
       }
       this.reportStoreError("audit.write", name);
     });
-    this.catalog = loadCatalog((config.catalog ?? builtinCatalog) as readonly CatalogAppInput[], { allowInsecureLocalhost: this.allowInsecureLocalhost });
+    this.catalog = loadCatalog((config.catalog ?? builtinCatalog) as readonly AnyCatalogInput[], { allowInsecureLocalhost: this.allowInsecureLocalhost });
+    for (const [provider, c] of Object.entries(config.clients ?? {})) {
+      const ok = (s: unknown, max: number) => typeof s === "string" && s.length >= 1 && s.length <= max && !/[\x00-\x20\x7f]/.test(s);
+      if (!/^[a-z][a-z0-9-]{0,23}$/.test(provider) || !c || !ok(c.id, 256) || (c.secret !== undefined && !ok(c.secret, 1024))) throw new ConnectorError("config_invalid", `clients.${provider} needs an id (and a secret, if the provider has one) without spaces.`);
+      this.hostClients.set(provider, { id: c.id, ...(c.secret ? { secret: c.secret } : {}) });
+    }
+    const allow = config.allowPersonalClients ?? true;
+    this.personalAllowed = (provider) => (Array.isArray(allow) ? allow.includes(provider) : allow === true);
     this.limits = {
       pendingPerPrincipalPerHour: config.limits?.pendingPerPrincipalPerHour ?? 10,
       openPendingPerPrincipal: config.limits?.openPendingPerPrincipal ?? 5,
       pendingGlobalPerMinute: config.limits?.pendingGlobalPerMinute ?? 300,
       registrationsPerIssuerPerHour: config.limits?.registrationsPerIssuerPerHour ?? 30,
       registrationsPerPrincipalPerHour: config.limits?.registrationsPerPrincipalPerHour ?? 5,
+      apiCallsPerPrincipalPerMinute: config.limits?.apiCallsPerPrincipalPerMinute ?? 120,
+      approvalsPerPrincipalPerHour: config.limits?.approvalsPerPrincipalPerHour ?? 60,
+      clientChangesPerPrincipalPerHour: config.limits?.clientChangesPerPrincipalPerHour ?? 20,
     };
     this.identity = { name: "Sochen", ...config.client };
     this.retentionDays = config.auditRetentionDays ?? 365;
@@ -213,6 +269,18 @@ export class Connector {
     this.discoveryFetch = createSafeFetch({ ...opts, followRedirects: true });
     this.strictFetch = createSafeFetch({ ...opts, followRedirects: false });
     this.guard = new DiscoveryGuard({ ...opts, now: this.now, emit: (e) => this.emit(e), ...config.discovery });
+    this.apiFetch = createSafeFetch({ ...opts, followRedirects: false, maxBytes: 6 * 1_048_576, timeoutMs: 20_000 });
+    this.kit = {
+      store: this.store,
+      sealer: this.sealer,
+      now: this.now,
+      audit: this.audit,
+      limits: this.limits,
+      hooks: this.hooks,
+      emit: (e) => this.emit(e),
+      limit: (key, windowMs, max) => this.limit(key, windowMs, max),
+      active: (p) => this.active(p),
+    };
   }
 
   private emit(event: ConnectorEvent): void {
@@ -235,12 +303,21 @@ export class Connector {
     return app;
   }
 
+  /** The catalog entry for a remote MCP server. Throws for an API app. */
+  mcpApp(id: string): McpApp {
+    const app = this.app(id);
+    if (app.kind !== "mcp") throw new ConnectorError("app_unknown", "That app is not an MCP server.");
+    return app;
+  }
+
   startUrl(pendingId: string): string {
     return `${this.baseUrl}${this.startPath}?p=${encodeURIComponent(pendingId)}`;
   }
 
   // ---- sealing contexts ----
-  private grantFields = (p: Principal, app: CatalogApp) => [p.issuer, p.id, app.id, app.url, app.issuer];
+  /** What a grant is bound to besides the person and the app: the server address and issuer (MCP), or the pinned origin and token endpoint (API). A changed pin makes old grants unreadable. */
+  private pin = (app: CatalogApp): [string, string] => (app.kind === "mcp" ? [app.url, app.issuer] : [app.baseUrl, app.auth.type === "oauth2" ? app.auth.tokenEndpoint : "api-key"]);
+  private grantFields = (p: Principal, app: CatalogApp) => [p.issuer, p.id, app.id, ...this.pin(app)];
   private pendingFields = (p: Principal, appId: string, pendingId: string) => [p.issuer, p.id, appId, pendingId];
   private clientFields = (issuer: string, redirectUri: string) => [issuer, redirectUri];
   private revocationFields = (p: Principal, appId: string, id: string) => [p.issuer, p.id, appId, id];
@@ -290,20 +367,23 @@ export class Connector {
    * authorization server's URL is only ever reached through it, by the right person.
    * `callbackPathPrefix` pins where on this host eve's callback may live.
    */
-  async beginSignIn(args: { principal: Principal; appId: string; callbackUrl: string; callbackPathPrefix?: string }): Promise<{ pendingId: string; startUrl: string; expiresAt: number }> {
+  async beginSignIn(args: { principal: Principal; appId: string; callbackUrl?: string; callbackPathPrefix?: string }): Promise<{ pendingId: string; startUrl: string; expiresAt: number }> {
     const { principal } = args;
     assertPrincipal(principal);
     const app = this.app(args.appId);
     if (!(await this.active(principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
 
-    let cb: URL;
-    try {
-      cb = new URL(args.callbackUrl);
-    } catch {
-      throw new ConnectorError("callback_invalid", "Bad callback.");
-    }
-    if (cb.origin !== this.baseOrigin || cb.username || cb.password || cb.hash || (args.callbackPathPrefix && !cb.pathname.startsWith(args.callbackPathPrefix))) {
-      throw new ConnectorError("callback_invalid", "Bad callback.");
+    // Where the browser goes when it is done: an address on this host, or nowhere (the connector shows its own page).
+    let cb: URL | undefined;
+    if (args.callbackUrl !== undefined) {
+      try {
+        cb = new URL(args.callbackUrl);
+      } catch {
+        throw new ConnectorError("callback_invalid", "Bad callback.");
+      }
+      if (cb.origin !== this.baseOrigin || cb.username || cb.password || cb.hash || (args.callbackPathPrefix && !cb.pathname.startsWith(args.callbackPathPrefix))) {
+        throw new ConnectorError("callback_invalid", "Bad callback.");
+      }
     }
 
     const who = flow.sha256(JSON.stringify([principal.issuer, principal.id]));
@@ -315,6 +395,7 @@ export class Connector {
     await this.limit(`pending:p:${who}`, HOUR, this.limits.pendingPerPrincipalPerHour);
     await this.limit("pending:global", 60_000, this.limits.pendingGlobalPerMinute);
 
+    if (app.kind === "api") return this.beginApiSignIn(principal, app, cb, now);
     const server = await this.guard.discover(app, this.discoveryFetch);
     const scope = app.scopes?.join(" ");
     const { key: clientKey, info } = await this.ensureClient(app, server, principal, who, scope);
@@ -325,7 +406,7 @@ export class Connector {
     const target = new URL(url);
     if (target.origin !== new URL(server.authorizationEndpoint).origin) throw new ConnectorError("endpoint_origin", "Bad authorization address.");
 
-    const payload: PendingPayload = { v: 1, verifier, authorizeUrl: url, callbackUrl: cb.toString(), clientKey, server, resource, ...(scope ? { scope } : {}) };
+    const payload: PendingPayload = { v: 1, verifier, authorizeUrl: url, ...(cb ? { callbackUrl: cb.toString() } : {}), clientKey, server, resource, ...(scope ? { scope } : {}) };
     await this.store.insertPending({
       id: pendingId,
       principal,
@@ -340,6 +421,151 @@ export class Connector {
     });
     await this.audit.write({ type: "signin_started", principal, appId: app.id });
     return { pendingId, startUrl: this.startUrl(pendingId), expiresAt: now + PENDING_TTL_MS };
+  }
+
+  /** Sign-in for an API app: OAuth with the person's or the host's client, or a page where the person pastes a key. */
+  private async beginApiSignIn(principal: Principal, app: ApiApp, cb: URL | undefined, now: number): Promise<{ pendingId: string; startUrl: string; expiresAt: number }> {
+    const pendingId = b64u(16);
+    const state = b64u(32);
+    let payload: PendingPayload;
+    if (api.isOAuthApp(app)) {
+      const resolved = await this.resolveClient(principal, app.auth.provider);
+      if (!resolved) throw new ConnectorError("client_not_configured", "This app needs an OAuth client set up first.");
+      const { url, verifier } = api.authorizeUrl(app, resolved.client, this.redirectUri, state);
+      payload = { v: 1, ...(verifier ? { verifier } : {}), authorizeUrl: url, ...(cb ? { callbackUrl: cb.toString() } : {}), clientKey: resolved.key, server: api.pinnedServer(app), resource: app.baseUrl, scope: app.auth.scopes.join(" ") };
+    } else {
+      payload = { v: 1, authorizeUrl: "", ...(cb ? { callbackUrl: cb.toString() } : {}), clientKey: `key:${app.id}`, server: api.pinnedServer(app), resource: app.baseUrl };
+    }
+    await this.store.insertPending({
+      id: pendingId,
+      principal,
+      appId: app.id,
+      stateHash: flow.sha256(state),
+      sealed: this.sealer.seal("pending", this.pendingFields(principal, app.id, pendingId), JSON.stringify(payload)),
+      status: "created",
+      nonceHash: null,
+      outcome: null,
+      createdAt: now,
+      expiresAt: now + PENDING_TTL_MS,
+    });
+    await this.audit.write({ type: "signin_started", principal, appId: app.id });
+    return { pendingId, startUrl: this.startUrl(pendingId), expiresAt: now + PENDING_TTL_MS };
+  }
+
+  // ---- OAuth clients for API apps: the person's own, else the host's ----
+  private personalFields = (p: Principal, provider: string) => [p.issuer, p.id, provider];
+
+  /** Whether this person may bring their own client for the provider on this host. */
+  canBringOwnClient(provider: string): boolean {
+    return this.personalAllowed(provider);
+  }
+
+  /** Providers API apps in the catalog sign in with. */
+  providers(): string[] {
+    return [...new Set(this.catalog.flatMap((a) => (a.kind === "api" && a.auth.type === "oauth2" ? [a.auth.provider] : [])))];
+  }
+
+  hasHostClient(provider: string): boolean {
+    return this.hostClients.has(provider);
+  }
+
+  private async personalClient(principal: Principal, provider: string): Promise<{ client: api.OAuthClient; fingerprint: string } | undefined> {
+    if (!this.personalAllowed(provider)) return undefined;
+    const rec = await this.store.getPersonalClient(principal, provider);
+    if (!rec) return undefined;
+    try {
+      const c = JSON.parse(this.sealer.open("personal_client", this.personalFields(principal, provider), rec.sealed)) as { id: string; secret?: string };
+      return { client: { id: c.id, ...(c.secret ? { secret: c.secret } : {}) }, fingerprint: rec.fingerprint };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The client this person signs in to a provider's apps with: their own if saved (and allowed), else the host's, else none. */
+  async resolveClient(principal: Principal, provider: string): Promise<{ client: api.OAuthClient; source: "person" | "host"; key: string } | undefined> {
+    const own = await this.personalClient(principal, provider);
+    if (own) return { client: own.client, source: "person", key: `person:${provider}:${own.fingerprint}` };
+    const host = this.hostClients.get(provider);
+    return host ? { client: host, source: "host", key: `host:${provider}:${api.clientFingerprint(host.id)}` } : undefined;
+  }
+
+  /** The client a grant (or sign-in) was made with, found again by its key. A client that was replaced or removed fails: the person signs in again. */
+  private async clientForKey(principal: Principal, provider: string, clientKey: string): Promise<api.OAuthClient> {
+    const [source, , fingerprint] = clientKey.split(":");
+    if (source === "person") {
+      const own = await this.personalClient(principal, provider);
+      if (!own || own.fingerprint !== fingerprint) throw new ConnectorError("client_replaced", "The sign-in client was replaced.");
+      return own.client;
+    }
+    const host = this.hostClients.get(provider);
+    if (!host) throw new ConnectorError("client_unavailable", "The sign-in client is not configured.", true);
+    if (api.clientFingerprint(host.id) !== fingerprint) throw new ConnectorError("client_replaced", "The sign-in client was replaced.");
+    return host;
+  }
+
+  /**
+   * Saves the person's own OAuth client for a provider, sealed. Grants made with their previous own
+   * client are disconnected (the revocations are queued first), so they sign in again with the new one.
+   * Never echoes the secret.
+   */
+  async savePersonalClient(principal: Principal, provider: string, input: { id: string; secret: string }): Promise<void> {
+    assertPrincipal(principal);
+    this.assertProviderOwnClient(provider);
+    const id = typeof input?.id === "string" ? input.id.trim() : "";
+    const secret = typeof input?.secret === "string" ? input.secret.trim() : "";
+    if (!/^[A-Za-z0-9._~:@\/+=-]{8,256}$/.test(id)) throw new ConnectorError("client_invalid", "That doesn't look like a client ID.");
+    if (!/^[\x21-\x7e]{6,512}$/.test(secret)) throw new ConnectorError("client_invalid", "That doesn't look like a client secret.");
+    if (!(await this.active(principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
+    await this.limit(`client:p:${flow.sha256(JSON.stringify([principal.issuer, principal.id]))}`, HOUR, this.limits.clientChangesPerPrincipalPerHour);
+    const fingerprint = api.clientFingerprint(id);
+    const now = this.now();
+    const prior = await this.store.getPersonalClient(principal, provider);
+    await this.store.putPersonalClient({ principal, provider, sealed: this.sealer.seal("personal_client", this.personalFields(principal, provider), JSON.stringify({ id, secret })), fingerprint, createdAt: prior?.createdAt ?? now, updatedAt: now });
+    await this.audit.write({ type: "client_saved", principal, code: provider });
+    await this.disconnectClientGrants(principal, provider, fingerprint);
+  }
+
+  /** Removes the person's own client for a provider and disconnects the grants made with it. False when there was none and nothing to disconnect. */
+  async deletePersonalClient(principal: Principal, provider: string): Promise<boolean> {
+    assertPrincipal(principal);
+    if (!this.providers().includes(provider)) throw new ConnectorError("provider_unknown", "Unknown provider.");
+    await this.limit(`client:p:${flow.sha256(JSON.stringify([principal.issuer, principal.id]))}`, HOUR, this.limits.clientChangesPerPrincipalPerHour);
+    const removed = await this.store.deletePersonalClient(principal, provider);
+    if (removed) await this.audit.write({ type: "client_deleted", principal, code: provider });
+    const disconnected = await this.disconnectClientGrants(principal, provider, undefined);
+    return removed || disconnected > 0;
+  }
+
+  /** Whether the person has their own client for the provider, and its (non-secret) id. */
+  async personalClientInfo(principal: Principal, provider: string): Promise<{ id: string } | undefined> {
+    assertPrincipal(principal);
+    const own = await this.personalClient(principal, provider);
+    return own ? { id: own.client.id } : undefined;
+  }
+
+  private assertProviderOwnClient(provider: string): void {
+    if (!this.providers().includes(provider)) throw new ConnectorError("provider_unknown", "Unknown provider.");
+    if (!this.personalAllowed(provider)) throw new ConnectorError("personal_clients_off", "This host does not let people bring their own client for that provider.");
+  }
+
+  /** Disconnects the person's grants for the provider's apps that were made with one of their own clients other than `keep` (a fingerprint). */
+  private async disconnectClientGrants(principal: Principal, provider: string, keep: string | undefined): Promise<number> {
+    let n = 0;
+    let failed = false;
+    for (const g of await this.store.listGrants(principal)) {
+      const app = this.catalog.find((a) => a.id === g.appId);
+      if (!app || !api.isOAuthApp(app) || app.auth.provider !== provider) continue;
+      const [source, , fp] = g.clientKey.split(":");
+      if (source !== "person" || fp === keep) continue;
+      try {
+        if (await this.disconnect(principal, g.appId)) n += 1;
+      } catch (e) {
+        failed = true;
+        this.reportStoreError("client.disconnect", e);
+      }
+    }
+    if (failed) throw new ConnectorError("disconnect_incomplete", "Some apps could not be disconnected. Try again.", true);
+    return n;
   }
 
   /** Reads the shared registration. `info` is set only when it is present, readable, marked alive and not expired. */
@@ -408,6 +634,7 @@ export class Connector {
    */
   async resetClient(appId: string): Promise<boolean> {
     const app = this.app(appId);
+    if (app.kind !== "mcp") return false;
     const key = flow.clientKeyOf(app.issuer, this.redirectUri);
     const rec = await this.store.getClient(key);
     return rec ? this.markClientDead(key, app.issuer, rec.sealed) : false;
@@ -432,6 +659,8 @@ export class Connector {
     const p = await this.store.getPending(pendingId);
     if (!p || this.now() >= p.expiresAt || p.status !== "created") throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     if (!(await this.active(p.principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
+    const owner = this.catalog.find((a) => a.id === p.appId);
+    if (!owner || (owner.kind === "api" && owner.auth.type !== "oauth2")) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
     const payload = this.openPending(p);
     const sealed = opts.confirmedWithoutSession ? this.sealer.seal("pending", this.pendingFields(p.principal, p.appId, p.id), JSON.stringify({ ...payload, confirmedWithoutSession: true })) : undefined;
     if (!(await this.store.transitionPending(pendingId, ["created"], { status: "started", nonceHash: flow.sha256(nonce), ...(sealed ? { sealed } : {}) }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
@@ -467,6 +696,7 @@ export class Connector {
       await this.store.transitionPending(p.id, ["completing"], { status: "failed", outcome: "pending_invalid" });
       return { kind: "error" };
     }
+    const app = this.catalog.find((a) => a.id === p.appId);
     const done = async (outcome: string | null): Promise<CallbackOutcome> => {
       if (outcome) {
         try {
@@ -476,6 +706,8 @@ export class Connector {
         }
         await this.audit.write({ type: "signin_failed", principal: p.principal, appId: p.appId, code: outcome });
       }
+      // No host page to return to (a sign-in begun without a callback): the connector says so itself.
+      if (!payload.callbackUrl) return outcome ? { kind: "failed" } : { kind: "connected", appName: app?.name ?? "the app" };
       const to = new URL(payload.callbackUrl);
       to.searchParams.set("connector", p.id);
       return { kind: "redirect", location: to.toString() };
@@ -495,16 +727,22 @@ export class Connector {
     const code = query.get("code");
     if (!code || code.length > 4096) return done("invalid_response");
 
-    const app = this.catalog.find((a) => a.id === p.appId);
     if (!app) return done("app_unknown");
     let tokens: flow.Tokens;
-    let info: OAuthClientInformationMixed;
+    let clientId: string;
     let usedClient: string | undefined;
     try {
-      const client = await this.loadClient(payload.clientKey, payload.server.issuer);
-      info = client.info;
-      usedClient = client.sealed;
-      tokens = await flow.exchange(payload.server, info, code, payload.verifier, this.redirectUri, payload.resource, app.scopes, this.now(), withDeadline(this.strictFetch, 10_000));
+      if (app.kind === "api") {
+        if (!api.isOAuthApp(app)) return done("invalid_response");
+        const client = await this.clientForKey(p.principal, app.auth.provider, payload.clientKey);
+        clientId = client.id;
+        tokens = await api.exchange(app, client, code, payload.verifier, this.redirectUri, this.now(), withDeadline(this.strictFetch, 10_000));
+      } else {
+        const loaded = await this.loadClient(payload.clientKey, payload.server.issuer);
+        clientId = loaded.info.client_id;
+        usedClient = loaded.sealed;
+        tokens = await flow.exchange(payload.server, loaded.info, code, payload.verifier!, this.redirectUri, payload.resource, app.scopes, this.now(), withDeadline(this.strictFetch, 10_000));
+      }
     } catch (e) {
       // The server did issue tokens, but we refuse them: they are revoked, not just dropped.
       if (e instanceof flow.TokensRefused) await this.revokeIssued(p.principal, app, payload, e.tokens);
@@ -515,21 +753,30 @@ export class Connector {
       return done(e instanceof ConnectorError && /^[a-z_]+$/.test(e.code) ? e.code : "exchange_failed");
     }
 
-    const grant: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.scope ? { scope: tokens.scope } : {}), server: payload.server, resource: payload.resource, clientId: info.client_id };
+    const grant: GrantPayload = { v: 1, accessToken: tokens.accessToken, ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.scope ? { scope: tokens.scope } : {}), server: payload.server, resource: payload.resource, clientId };
+    const stored = await this.persistGrant(p, app, grant, { expiresAt: tokens.expiresAt, scopes: (tokens.scope ?? payload.scope ?? "").split(/\s+/).filter(Boolean), clientKey: payload.clientKey }, tokens);
+    return done(stored ? null : "store_failed");
+  }
+
+  /**
+   * Stores the grant a finished sign-in made. The sign-in is marked done first: if it was purged meanwhile
+   * (the account was deleted) that fails and nothing is stored. Only then is the grant written, replacing an
+   * older one by compare-and-set. Tokens that were issued but not kept are revoked. Audits and tells the host.
+   * The sign-in must be in "completing".
+   */
+  private async persistGrant(p: PendingRecord, app: CatalogApp, grant: GrantPayload, meta: { expiresAt: number | null; scopes: string[]; clientKey: string }, issued?: flow.Tokens): Promise<boolean> {
     const now = this.now();
     const record = {
       principal: p.principal,
       appId: app.id,
       sealed: this.sealer.seal("grant", this.grantFields(p.principal, app), JSON.stringify(grant)),
-      expiresAt: tokens.expiresAt,
-      scopes: (tokens.scope ?? payload.scope ?? "").split(/\s+/).filter(Boolean),
-      clientKey: payload.clientKey,
+      expiresAt: meta.expiresAt,
+      scopes: meta.scopes,
+      clientKey: meta.clientKey,
       writtenBy: p.id,
       createdAt: now,
       updatedAt: now,
     };
-    // The sign-in is marked done first: if it was purged meanwhile (the account was deleted) that
-    // fails and nothing is stored. Only then is the grant written, replacing an older one by compare-and-set.
     let stored = false;
     try {
       if (await this.store.transitionPending(p.id, ["completing"], { status: "succeeded" })) {
@@ -545,10 +792,10 @@ export class Connector {
     } catch (e) {
       this.reportStoreError("pending.transition", e);
     }
-    // Tokens we won't keep are revoked, and the browser still goes back to eve either way.
+    // Tokens we won't keep are revoked.
     if (!stored) {
-      await this.revokeIssued(p.principal, app, payload, tokens);
-      return done("store_failed");
+      if (issued) await this.revokeIssued(p.principal, app, { server: grant.server, resource: grant.resource, clientKey: meta.clientKey }, issued);
+      return false;
     }
     await this.audit.write({ type: "signin_completed", principal: p.principal, appId: app.id });
     if (this.hooks.onConnected) {
@@ -558,7 +805,30 @@ export class Connector {
         /* the host's notification must not undo the sign-in */
       }
     }
-    return done(null);
+    return true;
+  }
+
+  /**
+   * The person pasted an API key on the connector's own page. The key is sealed like a token and never
+   * leaves this library's pages: it does not pass through chat. Single use: the sign-in link works once.
+   * The caller has checked that the person in the browser is `principal`.
+   */
+  async submitApiKey(principal: Principal, pendingId: string, key: string): Promise<{ callbackUrl?: string; appName: string }> {
+    assertPrincipal(principal);
+    const p = typeof pendingId === "string" ? await this.store.getPendingFor(principal, pendingId) : undefined;
+    const app = p ? this.catalog.find((a) => a.id === p.appId) : undefined;
+    if (!p || !app || app.kind !== "api" || app.auth.type !== "apiKey" || p.status !== "created" || this.now() >= p.expiresAt) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
+    if (!(await this.active(principal))) throw new ConnectorError("account_inactive", "This account can't connect apps right now.");
+    // Header-safe printable characters only: a key with a newline in it could inject headers.
+    if (typeof key !== "string" || !/^[\x21-\x7e]{8,2048}$/.test(key.trim())) throw new ConnectorError("key_invalid", "That doesn't look like an API key.");
+    const payload = this.openPending(p);
+    if (!(await this.store.transitionPending(p.id, ["created"], { status: "completing" }))) throw new ConnectorError("pending_invalid", "This sign-in link can't be used.");
+    const grant: GrantPayload = { v: 1, accessToken: key.trim(), server: payload.server, resource: payload.resource };
+    if (!(await this.persistGrant(p, app, grant, { expiresAt: null, scopes: [], clientKey: payload.clientKey }))) {
+      await this.audit.write({ type: "signin_failed", principal, appId: app.id, code: "store_failed" });
+      throw new ConnectorError("store_failed", "The key could not be saved. Try again.", true);
+    }
+    return { ...(payload.callbackUrl ? { callbackUrl: (() => { const to = new URL(payload.callbackUrl); to.searchParams.set("connector", p.id); return to.toString(); })() } : {}), appName: app.name };
   }
 
   /** The shared registration as stored, with the sealed value it came from (so a failure can mark exactly that one dead). */
@@ -623,7 +893,7 @@ export class Connector {
     } catch (e) {
       // The queue is unreachable: one direct attempt is still better than leaving live tokens behind.
       this.reportStoreError("revocation.enqueue", e);
-      const item = this.revokeItem(payload, clientKey ?? base.clientKey!);
+      const item = this.revokeItem(payload, clientKey ?? base.clientKey!, app);
       if (item) await this.tryRevoke(item, REVOKE_BUDGET_MS);
     }
   }
@@ -725,14 +995,26 @@ export class Connector {
         // One deadline for the whole refresh, so it ends well inside the lease.
         const deadlineSignal = AbortSignal.timeout(REFRESH_DEADLINE_MS);
         try {
-          const found = await this.guard.discover(app, withSignal(this.discoveryFetch, deadlineSignal));
-          if (drifted(current.server, found)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
-          server = found;
-          const client = await raceSignal(this.loadClient(leased.clientKey, current.server.issuer), deadlineSignal);
-          usedClient = client.sealed;
-          // The shared registration was replaced since this grant was made: its refresh token belongs to the old one.
-          if (current.clientId && client.info.client_id !== current.clientId) throw new ConnectorError("client_replaced", "The app's registration was replaced.");
-          tokens = await flow.refresh(server, client.info, current.refreshToken, current.resource, app.scopes, this.now(), withSignal(this.strictFetch, deadlineSignal));
+          if (app.kind === "api") {
+            // API apps pin their endpoints in the catalog: there is nothing to discover, only drift to rule out.
+            if (!api.isOAuthApp(app)) throw new ConnectorError("server_drift", "The app's sign-in changed.");
+            const pinned = api.pinnedServer(app);
+            if (drifted(current.server, pinned)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
+            server = pinned;
+            const client = await raceSignal(this.clientForKey(principal, app.auth.provider, leased.clientKey), deadlineSignal);
+            // The client was replaced since this grant was made: its refresh token belongs to the old one.
+            if (current.clientId && client.id !== current.clientId) throw new ConnectorError("client_replaced", "The sign-in client was replaced.");
+            tokens = await api.refresh(app, client, current.refreshToken, this.now(), withSignal(this.strictFetch, deadlineSignal));
+          } else {
+            const found = await this.guard.discover(app, withSignal(this.discoveryFetch, deadlineSignal));
+            if (drifted(current.server, found)) throw new ConnectorError("server_drift", "The app's sign-in server changed.");
+            server = found;
+            const client = await raceSignal(this.loadClient(leased.clientKey, current.server.issuer), deadlineSignal);
+            usedClient = client.sealed;
+            // The shared registration was replaced since this grant was made: its refresh token belongs to the old one.
+            if (current.clientId && client.info.client_id !== current.clientId) throw new ConnectorError("client_replaced", "The app's registration was replaced.");
+            tokens = await flow.refresh(server, client.info, current.refreshToken, current.resource, app.scopes, this.now(), withSignal(this.strictFetch, deadlineSignal));
+          }
         } catch (e) {
           if (e instanceof flow.TokensRefused) await this.revokeIssued(principal, app, { server, resource: current.resource }, e.tokens, leased.clientKey, current.refreshToken);
           const code = e instanceof ConnectorError ? e.code : "refresh_unavailable";
@@ -859,14 +1141,17 @@ export class Connector {
   }
 
   // ---- revoke and delete ----
-  private revokeItem(payload: GrantPayload, clientKey: string): RevokeItem | undefined {
+  private revokeItem(payload: GrantPayload, clientKey: string, app: CatalogApp): RevokeItem | undefined {
     const endpoint = payload.server.revocationEndpoint;
-    return endpoint ? { endpoint, issuer: payload.server.issuer, clientKey, refreshToken: payload.refreshToken, accessToken: payload.accessToken } : undefined;
+    if (!endpoint) return undefined;
+    // API apps revoke with the token alone: no client is looked up, so a removed client can't leave tokens live.
+    const apiStyle = api.isOAuthApp(app) ? { style: app.auth.style ?? "standard" } : undefined;
+    return { endpoint, issuer: payload.server.issuer, clientKey, refreshToken: payload.refreshToken, accessToken: payload.accessToken, ...(apiStyle ? { api: apiStyle } : {}) };
   }
 
   /** Writes the revocation to the queue (sealed) and returns its id. Undefined when the server has no revocation endpoint. Throws when the queue can't be written. */
   private async queueRevocation(principal: Principal, app: CatalogApp, payload: GrantPayload, clientKey: string, delayMs: number): Promise<Queued | undefined> {
-    const item = this.revokeItem(payload, clientKey);
+    const item = this.revokeItem(payload, clientKey, app);
     if (!item) return undefined;
     const id = randomUUID();
     const now = this.now();
@@ -892,8 +1177,16 @@ export class Connector {
    */
   private async tryRevoke(item: RevokeItem, budgetMs: number): Promise<boolean> {
     try {
-      const client = (await this.loadClient(item.clientKey, item.issuer)).info;
       const f = withDeadline(this.strictFetch, budgetMs);
+      if (item.api) {
+        // Slack's auth.revoke takes the token it revokes as the credential, and a refresh token can't be one.
+        const [refresh, access] = await Promise.all([
+          item.refreshToken && item.api.style !== "slack" ? api.revoke(item.api, item.endpoint, item.refreshToken, "refresh_token", f) : Promise.resolve("ok" as const),
+          api.revoke(item.api, item.endpoint, item.accessToken, "access_token", f),
+        ]);
+        return refresh === "ok" && access !== "failed";
+      }
+      const client = (await this.loadClient(item.clientKey, item.issuer)).info;
       const [refresh, access] = await Promise.all([
         item.refreshToken ? flow.revoke(item.endpoint, client, item.refreshToken, "refresh_token", f) : Promise.resolve("ok" as const),
         flow.revoke(item.endpoint, client, item.accessToken, "access_token", f),
@@ -1012,6 +1305,7 @@ export class Connector {
     assertPrincipal(principal);
     // Pending sign-ins go first: one that finishes after this can no longer store a grant.
     await this.store.deletePendingFor(principal);
+    await this.store.deleteApprovalsFor(principal);
     let failed = 0;
     for (const g of await this.store.listGrants(principal)) {
       try {
@@ -1026,22 +1320,25 @@ export class Connector {
       }
     }
     if (failed > 0) throw new ConnectorError("delete_incomplete", "Some apps could not be disconnected. Try again.", true);
+    // The person's own OAuth clients go last, once nothing is left that was made with them.
+    await this.store.deletePersonalClientsFor(principal);
     await this.audit.write({ type: "account_deleted", principal });
   }
 
   // ---- maintenance ----
   /** Removes expired pending sign-ins, finished rate-limit windows and audit rows past retention. */
-  async purge(): Promise<{ pending: number; audit: number; counters: number }> {
+  async purge(): Promise<{ pending: number; audit: number; counters: number; approvals: number }> {
     const { finished: _finished, ...out } = await this.purgeWithin(Infinity);
     return out;
   }
 
   /** Deletes in batches so no single statement is huge, until nothing is left or the deadline (a `performance.now()` value) passes. */
-  private async purgeWithin(deadline: number): Promise<{ pending: number; audit: number; counters: number; finished: boolean }> {
-    const out = { pending: 0, audit: 0, counters: 0, finished: true };
+  private async purgeWithin(deadline: number): Promise<{ pending: number; audit: number; counters: number; approvals: number; finished: boolean }> {
+    const out = { pending: 0, audit: 0, counters: 0, approvals: 0, finished: true };
     const now = this.now();
     const steps = [
       ["pending", (n: number) => this.store.purgeExpiredPending(now - PENDING_PURGE_GRACE_MS, n)],
+      ["approvals", (n: number) => this.store.purgeApprovals(now - PENDING_PURGE_GRACE_MS, n)],
       ["counters", (n: number) => this.store.purgeCounters(now, n)],
       ["audit", (n: number) => this.store.purgeAudit(now - this.retentionDays * 86_400_000, n)],
     ] as const;
@@ -1104,11 +1401,16 @@ export class Connector {
         revocations: { queued: stats.revocationsQueued, oldestAgeMs: stats.oldestRevocationAt === null ? null : Math.max(0, this.now() - stats.oldestRevocationAt) },
         underOtherKey: stats.underOtherKey,
         openBreakers: this.guard.openIssuers(),
+        apiAppsWithoutHostClient: this.apiAppsWithoutHostClient(),
       };
     } catch (e) {
       this.reportStoreError("health", e);
-      return { ok: false, store: { reachable: false }, keyRing, postQuantumTls, openBreakers: this.guard.openIssuers() };
+      return { ok: false, store: { reachable: false }, keyRing, postQuantumTls, openBreakers: this.guard.openIssuers(), apiAppsWithoutHostClient: this.apiAppsWithoutHostClient() };
     }
+  }
+
+  private apiAppsWithoutHostClient(): string[] {
+    return this.catalog.filter((a) => api.isOAuthApp(a) && !this.hostClients.has(a.auth.provider)).map((a) => a.id);
   }
 
   private keyRingWorks(): boolean {
@@ -1155,12 +1457,20 @@ export class Connector {
         /* leave it: it still opens under its old key while that key is listed */
       }
     }
+    for (const c of await this.store.adminListPersonalClients()) {
+      if (!this.sealer.isStale(c.sealed)) continue;
+      try {
+        if (await this.store.updatePersonalClientSealed(c.principal, c.provider, c.sealed, this.sealer.reseal("personal_client", this.personalFields(c.principal, c.provider), c.sealed))) clients += 1;
+      } catch {
+        /* still opens under its old key while that key is listed */
+      }
+    }
     const left = (await this.store.stats(this.sealer.currentKeyId)).underOtherKey;
-    return { grants, clients, remaining: left.grants + left.clients + left.revocations + left.pending };
+    return { grants, clients, remaining: left.grants + left.clients + left.revocations + left.pending + left.approvals + left.personalClients };
   }
 }
 
-type RevokeItem = { endpoint: string; issuer: string; clientKey: string; refreshToken?: string; accessToken: string };
+type RevokeItem = { endpoint: string; issuer: string; clientKey: string; refreshToken?: string; accessToken: string; api?: { style: "standard" | "slack" } };
 type Queued = { id: string; item: RevokeItem };
 
 export function createConnector(config: ConnectorConfig): Connector {

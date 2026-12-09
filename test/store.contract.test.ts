@@ -245,6 +245,41 @@ function contract(name: string, make: () => Promise<{ store: Store; close?: () =
       expect(await s.purgeCounters(7_001_100, 4)).toBe(1);
     });
 
+    it("keeps approvals and personal clients per principal, and approvals move once", async () => {
+      await ready;
+      const s = ctx.store;
+      const a = { id: "ap-1", principal: alice, appId: "gmail", tool: "send_message", risk: "message" as const, sealed: "sealed", status: "pending" as const, createdAt: 10, expiresAt: 1_000 };
+      await s.insertApproval(a);
+      expect(await s.getApproval(bob, "ap-1")).toBeUndefined();
+      expect(await s.getApproval(aliceElsewhere, "ap-1")).toBeUndefined();
+      expect((await s.getApproval(alice, "ap-1"))!.status).toBe("pending");
+      // Only the person it belongs to can decide it, and only while it hasn't expired.
+      expect(await s.transitionApproval(bob, "ap-1", ["pending"], "approved", 20)).toBe(false);
+      expect(await s.transitionApproval(alice, "ap-1", ["pending"], "approved", 2_000)).toBe(false);
+      expect(await s.transitionApproval(alice, "ap-1", ["pending"], "approved", 20)).toBe(true);
+      expect(await s.transitionApproval(alice, "ap-1", ["pending"], "denied", 20)).toBe(false);
+      expect(await s.transitionApproval(alice, "ap-1", ["approved"], "used", 20)).toBe(true);
+      expect(await s.transitionApproval(alice, "ap-1", ["approved"], "used", 20)).toBe(false);
+      expect(await s.countApprovalsSince(alice, 0)).toBeGreaterThanOrEqual(1);
+      expect(await s.countApprovalsSince(bob, 0)).toBe(0);
+      expect(await s.purgeApprovals(1_000)).toBeGreaterThanOrEqual(1);
+      expect(await s.getApproval(alice, "ap-1")).toBeUndefined();
+
+      const pc = (p: Principal, sealed: string) => ({ principal: p, provider: "google", sealed, fingerprint: "fp", createdAt: 1, updatedAt: 1 });
+      await s.putPersonalClient(pc(alice, "alice-client"));
+      await s.putPersonalClient(pc(bob, "bob-client"));
+      expect((await s.getPersonalClient(alice, "google"))!.sealed).toBe("alice-client");
+      expect(await s.getPersonalClient(aliceElsewhere, "google")).toBeUndefined();
+      await s.putPersonalClient(pc(alice, "alice-client-2")); // replaces
+      expect((await s.listPersonalClients(alice)).map((c) => c.sealed)).toEqual(["alice-client-2"]);
+      expect(await s.updatePersonalClientSealed(alice, "google", "stale", "x")).toBe(false);
+      expect(await s.updatePersonalClientSealed(alice, "google", "alice-client-2", "alice-client-3")).toBe(true);
+      expect(await s.deletePersonalClient(bob, "google")).toBe(true);
+      expect(await s.deletePersonalClient(bob, "google")).toBe(false);
+      expect(await s.deletePersonalClientsFor(alice)).toBe(1);
+      expect(await s.getPersonalClient(alice, "google")).toBeUndefined();
+    });
+
     it("counts the queue and the records still under another key", async () => {
       await ready;
       const s = ctx.store;

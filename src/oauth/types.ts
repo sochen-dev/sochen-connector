@@ -30,9 +30,11 @@ export interface GrantPayload {
 /** What a pending sign-in holds, sealed. */
 export interface PendingPayload {
   readonly v: 1;
-  readonly verifier: string;
+  /** Absent when the sign-in sends no PKCE challenge (some API providers) or is an API-key page. */
+  readonly verifier?: string;
   readonly authorizeUrl: string;
-  readonly callbackUrl: string;
+  /** Where the browser goes when it is done. Absent: the connector shows its own page. */
+  readonly callbackUrl?: string;
   readonly clientKey: string;
   readonly server: ValidatedServer;
   readonly resource: string;

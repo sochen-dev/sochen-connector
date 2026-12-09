@@ -51,7 +51,10 @@ import { zomato } from "./apps/zomato.js";
 import { loadCatalog } from "./load.js";
 
 export { loadCatalog } from "./load.js";
-export type { CatalogApp, CatalogAppInput, ToolEntry } from "./schema.js";
+export type { CatalogApp, CatalogAppInput, McpApp, ToolEntry } from "./schema.js";
+export type { AnyCatalogInput } from "./load.js";
+export { defineApiTool } from "./api.js";
+export type { ApiApp, ApiAppInput, ApiAuth, ApiKeyAuth, ApiRequest, ApiTool, OAuth2Auth, ShapeContext } from "./api.js";
 export { catalogAppSchema, createCatalogSchema } from "./schema.js";
 
 /** The apps this release ships. Only code review of this directory changes it: neither users nor the model can add apps. */

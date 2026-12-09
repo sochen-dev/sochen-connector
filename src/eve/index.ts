@@ -7,7 +7,7 @@ import {
   type McpClientConnectionDefinition,
 } from "eve/connections";
 import type { ApprovalContext, ApprovalStatus } from "eve/tools/approval";
-import type { CatalogApp } from "../catalog/schema.js";
+import type { CatalogApp, McpApp } from "../catalog/schema.js";
 import type { Connector } from "../connector.js";
 import { AuthorizationRequiredError, ConnectorError, isConnectorError, type Principal } from "../types.js";
 
@@ -47,7 +47,7 @@ function sessionPrincipal(auth: { principalType: string; principalId: string; is
 }
 
 /** The eve authorization for one catalog app. Exported so tests can drive it without the eve runtime. */
-export function authorizationFor(connector: Connector, app: CatalogApp) {
+export function authorizationFor(connector: Connector, app: McpApp) {
   return defineInteractiveAuthorization<{ pendingId: string }>({
     displayName: app.name,
     getToken: async ({ principal }) => {
@@ -112,7 +112,7 @@ export function approvalFor(connector: Connector, app: CatalogApp, options: EveO
   };
 }
 
-export function connectionFor(connector: Connector, app: CatalogApp, principal: Principal, options: EveOptions = {}): McpClientConnectionDefinition {
+export function connectionFor(connector: Connector, app: McpApp, principal: Principal, options: EveOptions = {}): McpClientConnectionDefinition {
   return defineMcpClientConnection({
     url: app.url,
     description: app.description,
@@ -135,7 +135,7 @@ export function connectorConnections(connector: Connector, options: EveOptions =
       "turn.started": async (_event, ctx) => {
         const principal = sessionPrincipal(ctx.session.auth.current as never);
         if (!principal) return null;
-        return Object.fromEntries(connector.catalog.map((app) => [app.id, connectionFor(connector, app, principal, options)]));
+        return Object.fromEntries(connector.catalog.flatMap((app) => (app.kind === "mcp" ? [app] : [])).map((app) => [app.id, connectionFor(connector, app, principal, options)]));
       },
     },
   });

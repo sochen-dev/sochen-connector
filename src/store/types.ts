@@ -71,6 +71,34 @@ export interface RevocationRecord {
   readonly createdAt: number;
 }
 
+export type ApprovalStatus = "pending" | "approved" | "denied" | "used";
+
+/** One request to approve one exact call. */
+export interface ApprovalRecord {
+  readonly id: string;
+  readonly principal: Principal;
+  readonly appId: string;
+  readonly tool: string;
+  readonly risk: Risk;
+  /** Sealed (kind "approval"): the tool, its arguments and a short summary for the person. */
+  readonly sealed: string;
+  readonly status: ApprovalStatus;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+/** A person's own OAuth client for a provider. */
+export interface PersonalClientRecord {
+  readonly principal: Principal;
+  readonly provider: string;
+  /** Sealed (kind "personal_client"): the client id and secret. */
+  readonly sealed: string;
+  /** Hash of the client id: grants remember which client issued them. */
+  readonly fingerprint: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
 export interface GrantPatch {
   readonly sealed?: string;
   /** A whole number of milliseconds (or null). A fractional or out-of-range value is an error in every store. */
@@ -87,7 +115,7 @@ export interface StoreStats {
   /** `createdAt` of the oldest queued revocation. */
   readonly oldestRevocationAt: number | null;
   /** Sealed records that are not under the key id asked about, or are in the old v1 format. */
-  readonly underOtherKey: { readonly grants: number; readonly clients: number; readonly revocations: number; readonly pending: number };
+  readonly underOtherKey: { readonly grants: number; readonly clients: number; readonly revocations: number; readonly pending: number; readonly approvals: number; readonly personalClients: number };
 }
 
 /**
@@ -158,6 +186,26 @@ export interface Store {
   rescheduleRevocation(id: string, attempts: number, nextAt: number): Promise<void>;
   deleteRevocation(id: string): Promise<void>;
   deleteRevocationsFor(principal: Principal): Promise<number>;
+
+  insertApproval(record: ApprovalRecord): Promise<void>;
+  getApproval(principal: Principal, id: string): Promise<ApprovalRecord | undefined>;
+  /** Moves the approval from one of `from` to `to`, atomically, only while it has not expired at `now`. False otherwise. */
+  transitionApproval(principal: Principal, id: string, from: readonly ApprovalStatus[], to: ApprovalStatus, now: number): Promise<boolean>;
+  /** Approvals this person created since `since` (any status). */
+  countApprovalsSince(principal: Principal, since: number): Promise<number>;
+  deleteApprovalsFor(principal: Principal): Promise<number>;
+  purgeApprovals(before: number, limit?: number): Promise<number>;
+
+  getPersonalClient(principal: Principal, provider: string): Promise<PersonalClientRecord | undefined>;
+  /** Saves the person's client for the provider, replacing any earlier one. */
+  putPersonalClient(record: PersonalClientRecord): Promise<void>;
+  /** Replaces the sealed value only if it is still `expected` (reseal). */
+  updatePersonalClientSealed(principal: Principal, provider: string, expected: string, sealed: string): Promise<boolean>;
+  deletePersonalClient(principal: Principal, provider: string): Promise<boolean>;
+  listPersonalClients(principal: Principal): Promise<PersonalClientRecord[]>;
+  deletePersonalClientsFor(principal: Principal): Promise<number>;
+  /** Maintenance: every personal client (a small table), for reseal. */
+  adminListPersonalClients(): Promise<PersonalClientRecord[]>;
 
   appendAudit(record: AuditRecord): Promise<void>;
   listAudit(principal: Principal, limit: number): Promise<AuditRecord[]>;

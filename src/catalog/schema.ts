@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { RISKS } from "../types.js";
+import type { ApiApp } from "./api.js";
 
 const risk = z.enum(RISKS);
-const noControl = (s: string) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(s);
+export const noControl = (s: string) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(s);
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -34,6 +35,7 @@ export function createCatalogSchema(allowLocal = false) {
   return z
   .object({
     /** eve's connection-name rule: lowercase letters, digits and dashes, starting with a letter. We allow 32 characters. */
+    kind: z.literal("mcp").optional(),
     id: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "lowercase letters, digits and dashes, starting with a letter, at most 32 characters"),
     name: text(60),
     /** The MCP server, a literal string (never looked up at build or run time). */
@@ -46,6 +48,8 @@ export function createCatalogSchema(allowLocal = false) {
     endpointOrigins: z.array(httpsUrl).max(4).optional(),
     description: text(300),
     risk,
+    /** A short grouping for a connectors page: "email", "calendar", "files", "chat"... */
+    category: z.string().regex(/^[a-z][a-z-]{0,23}$/).optional(),
     tools: z.record(z.string().min(1).max(128), toolEntry).optional(),
     scopes: z.array(z.string().min(1).max(100)).max(30).optional(),
     /** Must be on the homepage's host: icons are not fetched from arbitrary places. */
@@ -68,4 +72,7 @@ export const catalogAppSchema = createCatalogSchema(false);
 
 export type CatalogAppInput = z.input<typeof catalogAppSchema>;
 export type ToolEntry = z.infer<typeof toolEntry>;
-export type CatalogApp = Readonly<z.infer<typeof catalogAppSchema>>;
+/** A remote MCP server that registers itself with the person's sign-in. */
+export type McpApp = Readonly<Omit<z.infer<typeof catalogAppSchema>, "kind">> & { readonly kind: "mcp" };
+/** What the catalog holds: remote MCP servers and API apps. */
+export type CatalogApp = McpApp | ApiApp;
