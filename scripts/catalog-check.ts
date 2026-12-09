@@ -1,13 +1,20 @@
 /**
- * Probes every catalog server and writes catalog-report.json. Exits 1 when an app no longer
+ * Probes every catalog server and writes catalog-report.json. Exits 1 when an MCP app no longer
  * matches its pins (resource, issuer, endpoint origins), loses PKCE S256, stops offering
  * self-registration, or can't be reached after three tries.
+ *
+ * API apps need an OAuth client to sign in, so nothing is sent to their providers. They are checked
+ * statically: pinned https origins, scopes present, tool schemas compile to JSON schema, tool names
+ * and risks consistent, and the hosts they name resolve to public addresses.
  *
  *   npm run catalog:check
  */
 import { writeFile } from "node:fs/promises";
 import { connect } from "node:tls";
+import { inputJsonSchema } from "../src/catalog/api-validate.js";
 import { builtinCatalog } from "../src/catalog/index.js";
+import type { McpApp } from "../src/catalog/schema.js";
+import type { ApiApp } from "../src/catalog/api.js";
 import { ConnectorError } from "../src/types.js";
 import { checkUrl, createSafeFetch, HYBRID_GROUP, postQuantumTlsSupported } from "../src/net/safe-fetch.js";
 
@@ -16,6 +23,7 @@ import { discoverServer } from "../src/oauth/discovery.js";
 
 interface Row {
   id: string;
+  kind?: "mcp" | "api";
   url: string;
   issuer: string;
   ok: boolean;
@@ -63,8 +71,50 @@ async function supportsHybrid(rawUrl: string): Promise<boolean> {
 
 const fetchFn = createSafeFetch({ followRedirects: true, timeoutMs: 15_000 });
 
-async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
-  const row: Row = { id: app.id, url: app.url, issuer: app.issuer, ok: false };
+interface ApiRow {
+  id: string;
+  kind: "api";
+  ok: boolean;
+  failure?: string;
+  baseUrl: string;
+  auth: "oauth2" | "apiKey";
+  provider?: string;
+  scopes: number;
+  tools: number;
+  risks: Record<string, number>;
+  hostsResolve: boolean;
+}
+
+/** No request reaches the provider: only the entry's own consistency and whether its hosts resolve to public addresses. */
+async function checkApi(app: ApiApp): Promise<ApiRow> {
+  const risks: Record<string, number> = {};
+  let failure: string | undefined;
+  for (const t of app.tools) {
+    risks[t.risk] = (risks[t.risk] ?? 0) + 1;
+    try {
+      const json = inputJsonSchema(t);
+      if (json.type !== "object") failure = `schema_not_object:${t.name}`;
+    } catch {
+      failure = `schema_does_not_compile:${t.name}`;
+    }
+  }
+  const hosts = [app.baseUrl, ...app.extraOrigins, ...(app.auth.type === "oauth2" ? [app.auth.authorizationEndpoint, app.auth.tokenEndpoint, ...(app.auth.revocationEndpoint ? [app.auth.revocationEndpoint] : [])] : [])];
+  if (app.auth.type === "oauth2" && app.auth.scopes.length === 0) failure ??= "no_scopes";
+  if (!hosts.every((h) => h.startsWith("https://"))) failure ??= "not_https";
+  let hostsResolve = true;
+  for (const h of hosts) {
+    try {
+      await checkUrl(h);
+    } catch {
+      hostsResolve = false;
+      failure ??= "host_does_not_resolve";
+    }
+  }
+  return { id: app.id, kind: "api", ok: failure === undefined, ...(failure ? { failure } : {}), baseUrl: app.baseUrl, auth: app.auth.type, ...(app.auth.type === "oauth2" ? { provider: app.auth.provider } : {}), scopes: app.auth.type === "oauth2" ? app.auth.scopes.length : 0, tools: app.tools.length, risks, hostsResolve };
+}
+
+async function probe(app: McpApp): Promise<Row> {
+  const row: Row = { id: app.id, kind: "mcp", url: app.url, issuer: app.issuer, ok: false };
   let last = "unknown";
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -108,14 +158,19 @@ async function probe(app: (typeof builtinCatalog)[number]): Promise<Row> {
 
 if (!postQuantumTlsSupported()) console.log("note: this runtime cannot offer X25519MLKEM768, so every postQuantumTls value below is false.");
 if (behindProxy) console.log("note: HTTPS_PROXY is set, so postQuantumTls is not measured (the handshake would be with the proxy, not the server). Run it from a network without one.");
-const rows: Row[] = [];
-for (const app of builtinCatalog) rows.push(await probe(app));
+const rows: (Row | ApiRow)[] = [];
+for (const app of builtinCatalog) rows.push(app.kind === "api" ? await checkApi(app) : await probe(app));
 const failed = rows.filter((r) => !r.ok);
 const report = { checkedAt: new Date().toISOString(), summary: { apps: rows.length, ok: rows.length - failed.length, failed: failed.length }, apps: rows };
 await writeFile("catalog-report.json", `${JSON.stringify(report, null, 2)}\n`);
 
 for (const r of rows) {
-  const d = r.details;
+  if (r.kind === "api") {
+    const a = r as ApiRow;
+    console.log(`${a.ok ? "ok  " : "FAIL"} ${a.id.padEnd(9)} api ${a.ok ? `tools=${a.tools} risks=${JSON.stringify(a.risks)} scopes=${a.scopes}` : `failure=${a.failure}`} (static, no provider called)`);
+    continue;
+  }
+  const d = (r as Row).details;
   console.log(`${r.ok ? "ok  " : "FAIL"} ${r.id.padEnd(9)} ${r.ok ? `registration=${d!.selfRegistration} iss=${d!.issParameter} revoke=${d!.revocationEndpoint} postQuantumTls=${r.postQuantumTls ?? "unmeasured"}` : `failure=${r.failure}`}`);
 }
 console.log(`${report.summary.ok}/${report.summary.apps} apps ok`);

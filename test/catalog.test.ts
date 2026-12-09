@@ -4,7 +4,7 @@ import { builtinCatalog, loadCatalog } from "../src/catalog/index.js";
 const base = { id: "x", name: "X", url: "https://x.example/mcp", issuer: "https://auth.x.example", description: "X.", risk: "act" as const, homepage: "https://x.example" };
 
 describe("catalog", () => {
-  it("ships five valid, frozen apps with the right risks", () => {
+  it("ships 56 valid, frozen apps with the right risks", () => {
     expect(builtinCatalog.map((a) => a.id)).toEqual([
       "notion",
       "todoist",
@@ -56,6 +56,12 @@ describe("catalog", () => {
       "cashfree",
       "mercury",
       "lucid",
+      "gmail",
+      "google-calendar",
+      "google-drive",
+      "google-sheets",
+      "outlook",
+      "slack",
     ]);
     expect(builtinCatalog.find((a) => a.id === "zomato")!.risk).toBe("money");
     expect(Object.isFrozen(builtinCatalog)).toBe(true);

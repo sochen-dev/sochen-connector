@@ -48,6 +48,12 @@ import { wix } from "./apps/wix.js";
 import { zapier } from "./apps/zapier.js";
 import { zerodhaKite } from "./apps/zerodha-kite.js";
 import { zomato } from "./apps/zomato.js";
+import { gmail } from "./apps/gmail.js";
+import { googleCalendar } from "./apps/google-calendar.js";
+import { googleDrive } from "./apps/google-drive.js";
+import { googleSheets } from "./apps/google-sheets.js";
+import { outlook } from "./apps/outlook.js";
+import { slack } from "./apps/slack.js";
 import { loadCatalog } from "./load.js";
 
 export { loadCatalog } from "./load.js";
@@ -109,4 +115,10 @@ export const builtinCatalog = loadCatalog([
   cashfree,
   mercury,
   lucid,
+  gmail,
+  googleCalendar,
+  googleDrive,
+  googleSheets,
+  outlook,
+  slack,
 ]);
