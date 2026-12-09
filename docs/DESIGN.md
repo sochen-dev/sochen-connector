@@ -249,10 +249,7 @@ Verified in eve's source (`dist/src/execution/connections/callback-route.js`): t
 
 ## 10. Not in v0.1
 
-- Gateway mode: one MCP address in front of every signed-in app.
-- A plain SDK for other frameworks.
-- Apps without MCP (OpenAPI with provider presets).
-- Rate limits: the hook interface exists, but there is no implementation yet.
+- Gateway mode (done in 0.5, section 13), a plain SDK (0.5), apps without MCP (0.5, API apps), rate limits (0.2).
 - A hosted version.
 
 ## 12. Verified against eve (0.63.0) and implementation notes
@@ -289,3 +286,21 @@ Verified in eve's source (`dist/src/execution/connections/callback-route.js`): t
 - **Providers.** Discovery is cached per app for 60 s, and each issuer has a breaker (3 unreachable answers in a row open it for 30 s, then one trial call). Answers that don't match the catalog's pins don't count: they prove the server is up.
 - **Leases** are judged by the database's clock, so servers with drifting clocks can't both hold one.
 - **Events and health** exist so an operator can tell a TLS failure from a 503 and can check that an old key is safe to drop. Neither carries a secret.
+
+## 13. API apps, the SDK, personal clients and the gateway (0.5)
+
+**Catalog.** `CatalogApp = McpApp | ApiApp`. An API app has `kind: "api"`, a pinned `baseUrl` and `extraOrigins`, `auth` (OAuth 2 with endpoints pinned in the entry, or an API key), and tools. `validateApiApp` checks at load: https origins (loopback http only with `allowInsecureLocalhost`), scopes present, tool names and `<app>__<tool>` length, every input schema compiles to JSON schema, the app's risk equals its worst tool's, tool scopes are a subset of the app's. `scripts/catalog-check.ts` does the same statically and never calls a provider.
+
+**Sign-in.** `src/oauth/api.ts` implements the authorization-code flow against the pinned endpoints, with no discovery. `pinnedServer(app)` builds the same validated-server record MCP grants use, so drift checks and sealing are unchanged: the AAD pin is `[baseUrl, tokenEndpoint]`. Refresh uses the lease and compare-and-set path; revocation is queued before delete and needs no client secret (Slack uses `auth.revoke`; Microsoft has none). Slack uses `user_scope` and no PKCE because its PKCE is opt-in and drops the secret.
+
+**Call pipeline** (`Sdk.call`): validate input with zod; require a grant (else sign-in or setup); check the tool's scopes against the grant; policy decision; approval gate; per-person rate limit; build the request; `resolveRequest`; get the token (refreshing); `apiFetch`; read the answer; on 401 invalidate and retry once; 429 is a retryable error; provider errors become a code; optional `next` second request (look-then-write, same policy); `shape`; `finalize` (60,000-character cap, tokens redacted); audit `tool_call` (app, tool, risk, outcome; no arguments, no result).
+
+**Threat notes, API apps.** A builder is code in the catalog, reviewed like the entry, but it takes model-chosen input, so it returns a path that `resolveRequest` confines: one leading slash, no `//`, `://`, backslash, control character, whitespace or query in the path, and an origin equal to the base or a listed extra. Only `range` and `prefer` headers pass. Responses are read to 6 MiB and cut to 60,000 characters; redirects are not followed; provider error text never reaches the agent. Prompt injection in mail, files or messages is not solved: it is why `message` always asks and why calendar events never email guests (their risk stays `act` only because of that) and Outlook events carry no attendees. Sheets values are written raw so a formula in model text isn't evaluated.
+
+**Approvals.** `connector_approvals`: the call (tool, canonical JSON input, one-line summary) is sealed (kind `approval`), bound to person, app and tool. Status pending, approved, used, once; 15 minutes. The person approves through `connector.approve(person, id)` or the `/approve/<id>` page, which requires the host session (`resolvePrincipal`), the same-origin check and a cookie nonce equal to the form's. An approval id is the model's to quote, not to grant. A host hook can only tighten; money and message always ask.
+
+**Personal clients.** `connector_personal_clients`: sealed (kind `personal_client`, AAD issuer, id, provider). Resolution: the person's client (if the host allows it), else the host's, else `needs_setup`. A grant stores a client key `person|host:<provider>:<fingerprint>` (first 16 hex of sha256 of the client id). Refresh and revoke look the client up by that key: if it was replaced the grant is kept but unusable until sign-in (`client_replaced`); saving a different client, or deleting it, disconnects the person's grants made with the old one (revocations queued first). The secret is never echoed, logged, audited or put in an event. Inputs are shape-checked. Rate-limited per person.
+
+**Gateway.** `createGateway(connector, { resolvePrincipal })` returns a fetch handler: per request a low-level MCP `Server` and a stateless Streamable HTTP transport with JSON responses. `tools/list` is `connector.tools(person)`; `tools/call` is `connector.call` with an optional `approval_id` argument added to tools that can need approval. Threat notes: the gateway authenticates nothing itself, so the host's `resolvePrincipal` is the boundary; a request carrying an `Origin` not in `allowedOrigins` gets 403 (DNS rebinding); no state outlives a request; the approval link is for the person, and the agent cannot act on it.
+
+**Not done.** Proxying MCP apps through the SDK and gateway. The eve adapter exposes MCP apps only.

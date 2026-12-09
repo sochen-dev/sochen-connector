@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- **API apps.** Catalog entries with `kind: "api"`: a pinned base URL, OAuth 2 (PKCE, endpoints pinned in the entry) or an API key pasted on the connector's own page, and typed tools (zod input, request builder, optional response shaper). Refresh, revocation, leases, audit, the approval floor and rate limits are shared with MCP apps.
+- Six apps: `gmail`, `google-calendar`, `google-drive`, `google-sheets`, `outlook`, `slack`. Deletes, sharing, forwarding, mail rules and account settings are not offered.
+- **Plain SDK:** `connector.tools()`, `available()`, `call()`, `approve()`; statuses `ok`, `needs_approval`, `needs_sign_in`, `needs_setup`, `denied`, `error`. Formatters `toOpenAITools`, `toAnthropicTools`, `toAiSdkTools`, and `createToolRunner`.
+- **Gateway:** `createGateway(connector, { resolvePrincipal })`, one MCP Streamable HTTP endpoint with `<app>__<tool>` tools. Approval happens on the connector's `/approve/<id>` page, tied to the person's session.
+- **Approvals:** sealed, bound to person, app, tool and exact input, single use, 15 minutes.
+- **Bring your own client:** a person can save their own OAuth client per provider (sealed, never logged). Order: theirs, else the host's `clients`, else `needs_setup`. Grants remember their client; changing or deleting it revokes them. `allowPersonalClients` turns it off or limits it.
+- Pages: `/connect`, `/client`, `/approve/<id>`, and an API-key page under `/start`.
+- `npm run catalog:check` validates API apps statically.
+- Config: `clients`, `allowPersonalClients`, `clientPath`, `approvePath`, `connectPath`; limits `apiCallsPerPrincipalPerMinute`, `approvalsPerPrincipalPerHour`, `clientChangesPerPrincipalPerHour`. `Connector.mcpApp(id)`.
+
+### Migrations
+
+- `004_approvals_and_personal_clients.sql` adds two tables. Run `store.migrate()` as before.
+
+### Changed
+
+- `CatalogApp` is now `McpApp | ApiApp`. Code that reads `app.url` or `app.issuer` must narrow on `app.kind` (MCP entries have `kind: "mcp"`).
+- Slack apps use a client secret rather than PKCE.
+
+### Not yet
+
+- MCP apps through the SDK and gateway (`call()` answers `unsupported`; use eve).
+
 ## 0.4.0
 
 ### Added
