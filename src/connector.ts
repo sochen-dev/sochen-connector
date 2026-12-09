@@ -15,6 +15,7 @@ import type { GrantPayload, PendingPayload } from "./oauth/types.js";
 import { decide as decidePolicy, type PolicyHooks, type PolicyInput, type PolicyResult } from "./policy/index.js";
 import type { ConnectorEvent } from "./events.js";
 import type { Kit } from "./kit.js";
+import { type AppListing, type ApprovalRequest, type CallArgs, type CallResult, Sdk, type ToolDescriptor } from "./sdk/index.js";
 import { type FailureCause, Unavailable } from "./failure.js";
 import type { ClientRecord, GrantRecord, PendingRecord, Store, StoreStats } from "./store/types.js";
 import { assertPrincipal, AuthorizationRequiredError, ConnectorError, type Principal, samePrincipal } from "./types.js";
@@ -310,6 +311,49 @@ export class Connector {
     return app;
   }
 
+  // ---- the SDK: tools, a directory of apps, calls and approvals (see src/sdk) ----
+  private readonly sdk = new Sdk(this);
+
+  /** The tools this person can use right now. With `connect`, also a `connect_<app>` pseudo-tool for each app they could still connect. */
+  tools(principal: Principal, opts?: { connect?: boolean }): Promise<ToolDescriptor[]> {
+    return this.sdk.tools(principal, opts);
+  }
+
+  /** A directory for a "connectors" page: every app offered to this person with its status (connected, available, needs_setup) and the link to act. */
+  available(principal: Principal): Promise<AppListing[]> {
+    return this.sdk.available(principal);
+  }
+
+  /** Runs a tool through the policy. Returns `needs_approval`, `needs_sign_in`, `needs_setup`, `denied`, `error` or `ok`; never approves a message, a payment or an action by itself. */
+  call(principal: Principal, args: CallArgs): Promise<CallResult> {
+    return this.sdk.call(principal, args);
+  }
+
+  /** The person approves one pending request. Call it only from something that knows who they are. The agent never does. */
+  approve(principal: Principal, approvalId: string): Promise<boolean> {
+    return this.sdk.approve(principal, approvalId);
+  }
+
+  /** The person declines one pending request. */
+  declineApproval(principal: Principal, approvalId: string): Promise<boolean> {
+    return this.sdk.declineApproval(principal, approvalId);
+  }
+
+  /** What an approval page shows. Only that person can read it. */
+  getApproval(principal: Principal, approvalId: string): ReturnType<Sdk["getApproval"]> {
+    return this.sdk.getApproval(principal, approvalId);
+  }
+
+  /** The page where a person saves their own OAuth client for a provider. */
+  setupUrl(provider: string): string {
+    return `${this.baseUrl}${this.clientPath}?provider=${encodeURIComponent(provider)}`;
+  }
+
+  /** The link that signs the person in to an app (it starts the sign-in when opened, in their session). */
+  connectUrl(appId: string): string {
+    return `${this.baseUrl}${this.connectPath}?app=${encodeURIComponent(appId)}`;
+  }
+
   startUrl(pendingId: string): string {
     return `${this.baseUrl}${this.startPath}?p=${encodeURIComponent(pendingId)}`;
   }
@@ -463,6 +507,11 @@ export class Connector {
   /** Providers API apps in the catalog sign in with. */
   providers(): string[] {
     return [...new Set(this.catalog.flatMap((a) => (a.kind === "api" && a.auth.type === "oauth2" ? [a.auth.provider] : [])))];
+  }
+
+  /** The OAuth API apps that sign in through this provider's client. */
+  providerApps(provider: string): ApiApp[] {
+    return this.catalog.filter((a): a is api.OAuthApiApp => api.isOAuthApp(a) && a.auth.provider === provider);
   }
 
   hasHostClient(provider: string): boolean {

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Connector } from "../connector.js";
+import { PROVIDER_HELP } from "../catalog/providers.js";
 import { ConnectorError, type Principal, samePrincipal } from "../types.js";
 import { withTimeout } from "../util.js";
 
@@ -19,7 +20,13 @@ export interface Handlers {
   readonly start: (request: Request) => Promise<Response>;
   /** GET at the callback path. */
   readonly callback: (request: Request) => Promise<Response>;
-  /** Routes by path: start, callback, else 404. */
+  /** GET at the connect path: signs the signed-in person in to an app (`?app=<id>`). */
+  readonly connect: (request: Request) => Promise<Response>;
+  /** GET and POST at the client path: where a person saves their own OAuth client for a provider (`?provider=<name>`). */
+  readonly client: (request: Request) => Promise<Response>;
+  /** GET and POST at `<approvePath>/<id>`: where the person approves or declines one request. */
+  readonly approve: (request: Request) => Promise<Response>;
+  /** Routes by path: start, callback, connect, client, approve, else 404. */
   readonly handle: (request: Request) => Promise<Response>;
 }
 
@@ -117,6 +124,7 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const me = await who(request);
     if (!me.ok) return errorPage(500);
     if (me.principal && !samePrincipal(me.principal, pending.principal)) return errorPage(403);
+    if (pending.app.kind === "api" && pending.app.auth.type === "apiKey") return keyPage(request, pendingId, pending.app, me.principal);
 
     if (request.method === "GET") {
       const fresh = randomBytes(32).toString("base64url");
@@ -157,13 +165,152 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     }
   };
 
+  // ---- pages that need the host's own session: the key page, the client page, the connect link and approvals ----
+  const formCookie = secure ? "__Host-sochen_form" : "sochen_form";
+  const setForm = (nonce: string) => `${formCookie}=${nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=900${secure ? "; Secure" : ""}`;
+  const MAX_PAGE_FORM = 4096;
+  const needSession = () => page("Sign in", "<h1>Sign in first</h1><p>Open this page from the app, signed in to your account.</p>", 401);
+  const bad = (status = 400) => page("Not available", "<h1>This page can't be used</h1><p>The link may have expired, or it belongs to someone else.</p>", status);
+
+  /** Reads a form post: same origin, the form's nonce equal to this browser's cookie, a small body. Null when any check fails. */
+  const readForm = async (request: Request): Promise<URLSearchParams | null> => {
+    const origin = request.headers.get("origin");
+    if (origin !== null && origin !== connector.baseOrigin) return null;
+    const cookie = cookieValue(request, formCookie);
+    const text = await readSmallBody(request, MAX_PAGE_FORM);
+    if (text === null) return null;
+    const form = new URLSearchParams(text);
+    const n = form.get("n");
+    return cookie && n && cookie === n ? form : null;
+  };
+  const withNonce = (html: (nonce: string) => string, status = 200): Response => {
+    const nonce = randomBytes(32).toString("base64url");
+    return page("Connector", html(nonce), status, { "set-cookie": setForm(nonce) });
+  };
+
+  const keyPage = async (request: Request, pendingId: string, app: NonNullable<Awaited<ReturnType<Connector["inspectPending"]>>>["app"], me: Principal | null): Promise<Response> => {
+    if (!me) return needSession();
+    if (app.kind !== "api" || app.auth.type !== "apiKey") return errorPage();
+    const action = `${connector.startPath}?p=${encodeURIComponent(pendingId)}`;
+    const form = (nonce: string, message = "") => `<h1>Connect ${esc(app.name)}</h1><p>${esc(app.auth.type === "apiKey" ? app.auth.help : "")}</p>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>Paste the key here. It is stored encrypted and is never shown to the assistant.</p><form method="post" action="${esc(action)}"><input type="hidden" name="n" value="${esc(nonce)}"><p><input name="key" type="password" autocomplete="off" required style="width:100%;font:inherit;padding:.5rem"></p><button type="submit">Save key</button></form>`;
+    const show = (message?: string, status = 200) => withNonce((nonce) => form(nonce, message), status);
+    if (request.method === "GET") return show();
+    const body = await readForm(request);
+    if (!body) return bad(403);
+    try {
+      const done = await connector.submitApiKey(me, pendingId, body.get("key") ?? "");
+      return done.callbackUrl ? redirect(done.callbackUrl, { "set-cookie": `${formCookie}=; Path=/; Max-Age=0` }) : page("Connected", `<h1>${esc(done.appName)} is connected</h1><p>You can close this page and go back to the app.</p>`, 200);
+    } catch (e) {
+      if (e instanceof ConnectorError && e.code === "key_invalid") return show("That doesn't look like an API key. Check it and try again.", 400);
+      if (e instanceof ConnectorError) return errorPage();
+      throw e;
+    }
+  };
+
+  const guarded = (fn: (request: Request, me: Principal) => Promise<Response>) => async (request: Request): Promise<Response> => {
+    try {
+      const me = await who(request);
+      if (!me.ok) return errorPage(500);
+      if (!me.principal) return needSession();
+      return await fn(request, me.principal);
+    } catch (e) {
+      connector.reportStoreError("page", e);
+      return errorPage(503);
+    }
+  };
+
+  const connect = guarded(async (request, me) => {
+    if (request.method !== "GET") return errorPage(405);
+    const url = new URL(request.url);
+    const appId = url.searchParams.get("app") ?? "";
+    const app = connector.catalog.find((a) => a.id === appId);
+    if (!app) return bad(404);
+    if ((await connector.listConnected(me)).some((g) => g.appId === app.id)) return page("Connected", `<h1>${esc(app.name)} is already connected</h1><p>You can close this page.</p>`, 200);
+    try {
+      const result = await connector.call(me, { app: app.id, tool: "connect" });
+      if (result.status === "needs_sign_in") return redirect(result.url);
+      if (result.status === "needs_setup") return redirect(result.url);
+      return bad(404);
+    } catch {
+      return bad(500);
+    }
+  });
+
+  const client = guarded(async (request, me) => {
+    const url = new URL(request.url);
+    const provider = url.searchParams.get("provider") ?? "";
+    const help = PROVIDER_HELP[provider];
+    if (!connector.providers().includes(provider) || !connector.canBringOwnClient(provider)) return bad(404);
+    const name = help?.name ?? provider;
+    const here = `${connector.clientPath}?provider=${encodeURIComponent(provider)}`;
+    const render = async (message = "", status = 200) => {
+      const saved = await connector.personalClientInfo(me, provider);
+      const apps = connector.providerApps(provider);
+      const scopes = [...new Set(apps.flatMap((a) => (a.auth.type === "oauth2" ? a.auth.scopes : [])))];
+      const steps = (help?.steps ?? []).map((s) => `<li>${esc(s)}</li>`).join("");
+      return withNonce(
+        (nonce) =>
+          `<h1>Use your own ${esc(name)} client</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>This lets you connect ${esc(apps.map((a) => a.name).join(", "))} with an app you own, so nobody has to review it for you.</p><p>Redirect address (paste it exactly):</p><pre>${esc(connector.redirectUri)}</pre>${help ? `<p><a href="${esc(help.consoleUrl)}" rel="noreferrer noopener">Open the ${esc(name)} console</a></p>` : ""}<ol>${steps}</ol><p>Permissions the apps ask for:</p><pre>${esc(scopes.join("\n"))}</pre>${help?.note ? `<p>${esc(help.note)}</p>` : ""}${saved ? `<p>A client is saved: <code>${esc(saved.id)}</code>. Its secret is stored encrypted and is not shown.</p><form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><input type="hidden" name="action" value="delete"><button type="submit">Remove it and disconnect the apps that used it</button></form><p>To replace it, save a new one below (apps connected with the old one are disconnected).</p>` : ""}<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><input type="hidden" name="action" value="save"><p><label>Client ID<br><input name="id" autocomplete="off" required style="width:100%;font:inherit;padding:.5rem"></label></p><p><label>Client secret<br><input name="secret" type="password" autocomplete="off" required style="width:100%;font:inherit;padding:.5rem"></label></p><button type="submit">Save</button></form>`,
+        status,
+      );
+    };
+    if (request.method === "GET") return render(url.searchParams.has("saved") ? "Saved. You can connect the apps now." : url.searchParams.has("deleted") ? "Removed." : "");
+    if (request.method !== "POST") return errorPage(405);
+    const form = await readForm(request);
+    if (!form) return bad(403);
+    try {
+      if (form.get("action") === "delete") {
+        await connector.deletePersonalClient(me, provider);
+        return redirect(`${here}&deleted=1`);
+      }
+      await connector.savePersonalClient(me, provider, { id: form.get("id") ?? "", secret: form.get("secret") ?? "" });
+      return redirect(`${here}&saved=1`);
+    } catch (e) {
+      // Fixed text only: nothing the person typed is echoed back.
+      if (e instanceof ConnectorError && (e.code === "client_invalid" || e.code === "rate_limited" || e.code === "personal_clients_off" || e.code === "disconnect_incomplete")) {
+        return render(e.code === "client_invalid" ? "That client ID or secret doesn't look right. Check them and try again." : "That didn't work right now. Try again later.", 400);
+      }
+      throw e;
+    }
+  });
+
+  const approve = guarded(async (request, me) => {
+    const path = new URL(request.url).pathname;
+    let id = "";
+    try {
+      id = decodeURIComponent(path.slice(connector.approvePath.length + 1));
+    } catch {
+      return bad(404);
+    }
+    const a = id.length > 0 && id.length <= 64 ? await connector.getApproval(me, id) : undefined;
+    if (!a) return bad(404);
+    const here = `${connector.approvePath}/${encodeURIComponent(id)}`;
+    const show = (message = "") =>
+      withNonce((nonce) => {
+        const open = a.status === "pending";
+        const verdict = open ? "" : `<p><strong>${a.status === "approved" ? "Approved. The assistant can go ahead." : a.status === "denied" ? "Declined." : a.status === "used" ? "Already done." : "This request has expired."}</strong></p>`;
+        return `<h1>Approve this?</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>The assistant wants to do this in <strong>${esc(a.appName)}</strong> (${esc(a.risk)}):</p><p><strong>${esc(a.summary)}</strong></p><pre>${esc(a.details)}</pre>${verdict}${open ? `<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><button type="submit" name="decision" value="approve">Approve</button> <button type="submit" name="decision" value="decline" style="background:transparent;color:inherit">Decline</button></form>` : ""}`;
+      });
+    if (request.method === "GET") return show();
+    if (request.method !== "POST") return errorPage(405);
+    const form = await readForm(request);
+    if (!form) return bad(403);
+    const decision = form.get("decision");
+    if (decision !== "approve" && decision !== "decline") return bad(400);
+    await (decision === "approve" ? connector.approve(me, id) : connector.declineApproval(me, id));
+    return redirect(here);
+  });
+
   const callback = async (request: Request): Promise<Response> => {
     if (request.method !== "GET") return errorPage(405);
     const me = await who(request);
     try {
       const outcome = await connector.handleCallback(new URL(request.url).searchParams, { cookieNonce: cookieValue(request, cookieName), principal: me.ok ? me.principal : null });
       // The nonce has done its job once the callback has been handled.
-      return outcome.kind === "redirect" ? redirect(outcome.location, { "set-cookie": clearCookie }) : errorPage(400);
+      if (outcome.kind === "redirect") return redirect(outcome.location, { "set-cookie": clearCookie });
+      if (outcome.kind === "connected") return page("Connected", `<h1>${esc(outcome.appName)} is connected</h1><p>You can close this page and go back to the app.</p>`, 200, { "set-cookie": clearCookie });
+      if (outcome.kind === "failed") return page("Not connected", "<h1>That didn't work</h1><p>The app wasn't connected. Go back and try again.</p>", 400, { "set-cookie": clearCookie });
+      return errorPage(400);
     } catch {
       return errorPage(500);
     }
@@ -172,10 +319,16 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
   return {
     start,
     callback,
+    connect,
+    client,
+    approve,
     handle: async (request) => {
       const path = new URL(request.url).pathname;
       if (path === connector.startPath) return start(request);
       if (path === connector.callbackPath) return callback(request);
+      if (path === connector.connectPath) return connect(request);
+      if (path === connector.clientPath) return client(request);
+      if (path.startsWith(`${connector.approvePath}/`)) return approve(request);
       return new Response("Not found", { status: 404, headers: SECURITY });
     },
   };

@@ -3,7 +3,17 @@ export type { AccessToken, CallbackOutcome, ConnectorConfig, ConnectorHooks, Dis
 export type { ConnectorEvent } from "./events.js";
 export type { FailureCause, FailureKind } from "./failure.js";
 export { builtinCatalog, loadCatalog, catalogAppSchema } from "./catalog/index.js";
-export type { CatalogApp, CatalogAppInput, ToolEntry } from "./catalog/index.js";
+export { defineApiTool } from "./catalog/index.js";
+export type { AnyCatalogInput, ApiApp, ApiAppInput, ApiAuth, ApiKeyAuth, ApiRequest, ApiTool, CatalogApp, CatalogAppInput, McpApp, OAuth2Auth, ShapeContext, ToolEntry } from "./catalog/index.js";
+export { categoryOf } from "./catalog/categories.js";
+export { PROVIDER_HELP } from "./catalog/providers.js";
+export type { ProviderHelp } from "./catalog/providers.js";
+export { createToolRunner, jsonSchemaOf, parseToolName, toAiSdkTools, toAnthropicTools, toOpenAITools } from "./sdk/format.js";
+export type { ToolRunnerOptions } from "./sdk/format.js";
+export type { AppListing, AppStatus, ApprovalRequest, CallArgs, CallResult, JsonSchema, ToolDescriptor } from "./sdk/index.js";
+export { createGateway } from "./gateway/index.js";
+export type { GatewayOptions } from "./gateway/index.js";
+export { clip, decodeBase64Text, encodeBase64Url, htmlToText } from "./api/shape.js";
 export { createSealer } from "./crypto/index.js";
 export type { KeyRingInput, SealKind, Sealer } from "./crypto/index.js";
 export { createSafeFetch, checkUrl, postQuantumTlsSupported } from "./net/safe-fetch.js";
