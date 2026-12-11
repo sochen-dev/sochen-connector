@@ -13,9 +13,11 @@ Ways to use it:
 
 1. **eve adapter** (MCP apps), below.
 2. **Plain SDK** for any framework: `connector.tools()`, `connector.call()`, formatters for OpenAI, Anthropic and the Vercel AI SDK.
-3. **Gateway**: one MCP Streamable HTTP address in front of everything a person has connected, for any MCP client.
+3. **Gateway**: one MCP Streamable HTTP address in front of everything a person has connected, for any MCP client. It is also an MCP Apps server, so hosts that draw MCP Apps show each result as a card.
 
-Not in 0.5: MCP apps through the SDK or gateway (they work through eve only; `call()` answers `unsupported`), and a hosted version.
+Every answer and every approval of an API app comes with a **card**: a small tree of fixed components drawn by the connector from the typed data, never written by a model, so it costs no model tokens. See [Cards and previews](#cards-and-previews).
+
+Not in 0.6: MCP apps through the SDK or gateway (they work through eve only; `call()` answers `unsupported`), and a hosted version.
 
 ## Quick start with eve
 
@@ -88,7 +90,7 @@ const rows = await connector.available(person);         // directory for a "conn
 const result = await connector.call(person, { app: "gmail", tool: "find_threads", input: { query: "from:ana" } });
 ```
 
-`tools(principal, { connect? })` returns `{ app, tool, name: "<app>__<tool>", description, risk, kind, inputSchema }[]`. With `connect: true` an unconnected app gets a `connect_<app>` pseudo-tool that answers with a sign-in link.
+`tools(principal, { connect? })` returns `{ app, tool, name: "<app>__<tool>", description, risk, kind, inputSchema, hasCard }[]`. `hasCard` says whether a call can come back with a card. With `connect: true` an unconnected app gets a `connect_<app>` pseudo-tool that answers with a sign-in link.
 
 `available(principal)` returns one row per app: `id, name, description, icon, iconUrl?, category, kind ("mcp" | "api"), risk, status, url?`. `status` is `connected`, `available` (`url` signs in) or `needs_setup` (`url` is the page where the person saves their own OAuth client). An app is left out only when neither you nor the person may provide a client.
 
@@ -96,8 +98,8 @@ const result = await connector.call(person, { app: "gmail", tool: "find_threads"
 
 | status | meaning |
 | --- | --- |
-| `ok` | `result`, shaped and capped (60,000 characters); `truncated` when clipped |
-| `needs_approval` | `request.approveUrl` is the person's page; nothing was sent |
+| `ok` | `result`, shaped and capped (60,000 characters); `truncated` when clipped; `card` when the tool has one |
+| `needs_approval` | `request.approveUrl` is the person's page; `request.preview` is the card of exactly what will happen; nothing was sent |
 | `needs_sign_in` | `url` signs the person in |
 | `needs_setup` | `url` is the page for their own OAuth client |
 | `denied` | policy said no (`reason`) |
@@ -138,7 +140,57 @@ A catalog entry may use `auth: { type: "apiKey", header | query, help }`. The pe
 
 ### Writing an API app
 
-One file in `src/catalog/apps/`: `kind: "api"`, a pinned `baseUrl`, optional `extraOrigins`, `auth`, and tools made with `defineApiTool({ name, description, risk, input (zod), request(input) => ({ method, path, query?, body? }), shape?, summarize? })`. A builder returns a path, not a URL: it cannot name another host, only an origin the entry lists. Only the `range` and `prefer` headers can be set. Describe each tool in your own words and note the provider's docs URL in the file.
+One file in `src/catalog/apps/`: `kind: "api"`, a pinned `baseUrl`, optional `extraOrigins`, `auth`, and tools made with `defineApiTool({ name, description, risk, input (zod), request(input) => ({ method, path, query?, body? }), shape?, summarize?, card?, preview? })`. `card(result, input)` draws the shaped answer; `preview(input)` draws what a write will do, from its input only (see below). A builder returns a path, not a URL: it cannot name another host, only an origin the entry lists. Only the `range` and `prefer` headers can be set. Describe each tool in your own words and note the provider's docs URL in the file.
+
+## Cards and previews
+
+A card is plain JSON: `{ type: "Card", title, source?, children }`, built from eleven components and nothing else.
+
+| component | arguments |
+| --- | --- |
+| `Card` | title, children, source? |
+| `Section` | title, children (no sections inside) |
+| `Stat` | label, value, note? |
+| `Table` | columns, rows, note? |
+| `List` | items (Item, Message, Event, File or Link), note? |
+| `Item` | title, subtitle?, meta?, link? |
+| `Message` | from, to, date, subject, body, cc?, bcc? |
+| `Event` | title, when, where?, attendees?, link? |
+| `File` | name, kind, modified?, link? |
+| `Callout` | tone (info, success, warning, danger), title, text? |
+| `Link` | label, url (https only) |
+
+Every tool of the six API apps has one. Reads draw their answer (a list of mail, an event, a range of cells); anything that changes something draws a **preview** for its approval and a "Done" card after it ran.
+
+```ts
+const r = await connector.call(person, { app: "google-calendar", tool: "list_events", input: {} });
+if (r.status === "ok" && r.card) show(r.card);
+if (r.status === "needs_approval") showApproval(r.request.preview, r.request.approveUrl);
+
+import { toText, toCardHtml, toOpenUILang, cardForResult, cardLibrarySpec, cardPrompt, CARD_CSS } from "sochen-connector";
+toText(card);        // plain text, for SMS, a terminal, a chat without rich content
+toCardHtml(card);    // escaped, script-free HTML; put CARD_CSS on the page
+toOpenUILang(card);  // OpenUI Lang, for a host that renders it
+cardForResult(r, { appName: "Google Calendar" }); // a card for any status: approval, sign-in, setup, denied, error
+```
+
+**Drawn from data, deterministically.** A tool's `card` gets the shaped result (already cut to size, token removed) and the input; a `preview` gets the validated input and nothing else. Neither sees the clock, the locale or a model. Every card passes one gate, `cleanCard`, before it is shown or serialized: unknown components and fields are dropped, text is made plain (no control or direction-changing characters) and cut to size, and links must be https without credentials.
+
+**Previews show what will run.** The preview is drawn from the exact input the approval is sealed with, read back from the sealed text, on the approval page and in `request.preview` alike, so it cannot differ from what runs. Every value of the input appears (a test checks this for every write tool), lists such as guests and labels one per row. When something still has to be cut to fit (a very long text, more rows than a card holds) the card opens with "Not all of it fits here", and the approval page shows the exact request (JSON, under the card) open instead of folded; a request too long to show in full there (over 200,000 characters) cannot be approved on that page. What the input does not say is stated instead of guessed: a reply's recipients come from the original message, a saved draft's text is in Gmail. Invisible or direction-changing characters in the input get a warning. A tool without its own preview shows every field by name.
+
+**For hosts that render OpenUI Lang.** `cardLibrarySpec` is the component set as a library spec (`{ root: "Card", components: [{ name, description, props (zod), signature }] }`): register one component per entry and render what `toOpenUILang` writes. Every value is written as a JSON string literal with `<`, `>`, `]`, backtick and line separators escaped, so text can never end a string or start a statement, a comment, a fence or a marker. `cardPrompt` (about 760 characters, under 250 tokens) describes the grammar and components for a host that lets a model write cards of its own.
+
+## Use it inside Claude, ChatGPT and Slack (MCP Apps)
+
+The gateway is an MCP Apps server. Add its address to any client that takes a remote MCP server (in a chat app, as a custom connector) and authenticate it with your own `resolvePrincipal`.
+
+- Every tool with a card names the UI resource `ui://sochen-connector/card` in `_meta.ui.resourceUri`, with `visibility: ["model"]`: only the model may call tools, never the card.
+- Every such result carries its card (a `CardSpec`) in `_meta["sochen-connector/card"]`. Hosts give `_meta` to the card app and not to the model, so the model reads the answer once, in `content`, as before. A host that draws MCP Apps shows the card in a sandboxed iframe; any other client shows `content`.
+- The resource (`text/html;profile=mcp-app`, about 16 KB) is one self-contained document: the app (10 KiB, the connector's own code, no dependencies) and its styles are inlined, nothing is fetched, and it declares no connect, resource, frame or base-URI domains. Its own content security policy is `default-src 'none'` with the inlined script and stylesheet allowed by hash.
+- The card app does four things: the MCP Apps handshake, drawing the card (cleaned again with the same `cleanCard`, built as elements whose text is set as text), reporting its size, and asking the host to open a link the person clicks (`ui/open-link`; links have no `href` of their own, and when the host does not open links the address is shown as text). It never calls a tool, sends a message, updates the model's context, stores anything or loads anything. **It cannot approve.** An approval card links to the connector's approval page, where the person approves in their own session.
+- Colours follow the host's theme variables when it sends them, and the light or dark preference otherwise.
+
+The card app is built from `app/card-app.js` with `npm run cards:build` (esbuild; the build fails if the bundle pulls in any file but the app, `src/cards/spec.ts`, `src/cards/view.ts` and `src/api/shape.ts`, or contains a network call, navigation, markup from a string, code from text, storage, an address or a tool-call method) and committed as `src/cards/app.generated.ts`; CI runs `npm run cards:build -- --check`. OpenUI Lang stays the format for hosts that render cards themselves (`toOpenUILang`, `cardLibrarySpec`).
 
 ## Gateway
 
@@ -150,7 +202,7 @@ const mcp = createGateway(connector, { resolvePrincipal: (req) => personFromYour
 
 One MCP Streamable HTTP endpoint (stateless, JSON responses) that lists a person's connected API apps as `<app>__<tool>` tools and runs them through the same policy. A call that needs approval answers with the approval link; the model passes the `approval_id` back only after the person approved at the connector's page.
 
-**Authentication is yours.** The gateway has no accounts or tokens of its own: whoever `resolvePrincipal(request)` returns is the person whose connected apps are exposed. Put real authentication there (for example verify your own OAuth bearer token) and publish it with a `challenge` for `WWW-Authenticate`. A request that returns null gets 401. A request with an `Origin` header that is not in `allowedOrigins` gets 403 (browsers' DNS-rebinding defence). With `offerConnect: true` unconnected apps appear as `connect_<app>` tools. Using the gateway from eve means adding it as one MCP connection; eve's adapter itself exposes MCP apps only.
+**Authentication is yours.** The gateway has no accounts or tokens of its own: whoever `resolvePrincipal(request)` returns is the person whose connected apps are exposed. Put real authentication there (for example verify your own OAuth bearer token) and publish it with a `challenge` for `WWW-Authenticate`. A request that returns null gets 401. A request with an `Origin` header that is not in `allowedOrigins` gets 403 (browsers' DNS-rebinding defence). With `offerConnect: true` unconnected apps appear as `connect_<app>` tools. Using the gateway from eve means adding it as one MCP connection; eve's adapter itself exposes MCP apps only. The gateway also serves the card app: see [MCP Apps](#use-it-inside-claude-chatgpt-and-slack-mcp-apps).
 
 ## Security model, in short
 
@@ -163,6 +215,7 @@ One MCP Streamable HTTP endpoint (stateless, JSON responses) that lists a person
 - **Refresh** takes a short lease and compare-and-sets the result, so concurrent calls refresh once and a delete can't be undone by an in-flight refresh. No database transaction stays open across a network call. If the write that saves a refreshed token fails, it is retried within the lease before anything is given up.
 - **Revocation is queued before the grant is deleted,** so a crash can't leave live tokens that nothing will revoke. If the queue can't be written, the disconnect fails and the grant stays.
 - **API apps** (0.5) send requests only to the entry's pinned origin (and listed extras), over public https, with no redirects, a 6 MiB read cap and a 20-second limit. Provider errors are reduced to a code. Deletes, sharing, forwarding and account settings are not tools at all.
+- **Cards** are drawn by the connector from data, never by a model. Previews come from the sealed input of the approval. The card app in an MCP Apps host runs under a `default-src 'none'` policy, loads nothing and cannot call tools or approve.
 - **Audit** records the event, app, tool, risk and decision. Never tokens, arguments, query strings or server error text.
 - **Rate limits** cap sign-ins and client registrations per person, per server and overall.
 

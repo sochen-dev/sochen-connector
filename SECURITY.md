@@ -19,6 +19,7 @@ Please don't test against other people's accounts or against the real servers in
 - Personal OAuth clients: reading, using or overwriting another person's client, or the secret appearing anywhere but the sealed record.
 - The gateway's handling of origins and principals (authentication itself is the host's `resolvePrincipal`).
 - The eve adapter's handling of eve's authorization and approval contracts.
+- Cards and previews: a preview that differs from the input an approval is bound to, text that escapes its string in OpenUI Lang or its element in the approval page's HTML, and anything in the card app that can load or send something, call a tool or approve.
 
 ## What is not
 

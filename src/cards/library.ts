@@ -39,12 +39,14 @@ export const cardLibrarySpec: { readonly root: "Card"; readonly components: read
 });
 
 /**
- * For hosts that let a model write or point at cards: the grammar and the component set in under 250
- * tokens. The connector's own cards never need it: they are drawn from data, not written by a model.
+ * For hosts that let a model write cards of its own: the grammar and the component set, about 760
+ * characters (some 205 tokens with common tokenizers, under 250 with any). Whatever a model writes with it
+ * is still only drawn through the same eleven components. The connector's own cards never need it: they
+ * are drawn from data, not written by a model.
  */
 export const cardPrompt = [
-  "Cards are OpenUI Lang: one statement per line, `name = Component(args)`. Arguments go by position, text in double quotes, children as [names] of later lines. Begin with root. Use only these:",
+  "Cards are OpenUI Lang: one `id = Component(args)` per line, root first. Arguments by position, text in double quotes, children as [ids] of later lines:",
   ...cardLibrarySpec.components.map((c) => c.signature),
-  "Card and Section hold any of the others; a List holds Item, Message, Event, File or Link. tone is info, success, warning or danger. Links are https only. No other components, no HTML, no markdown.",
-  'Example:\nroot = Card("Inbox", [l], "Gmail")\nl = List([a])\na = Item("Lunch on Friday?", "Ana: are you free at one", "10:42")',
+  "No Section inside a Section. A List holds only Item, Message, Event, File, Link. tone: info, success, warning, danger. Links: https only. No HTML, no markdown.",
+  'Example:\nroot = Card("Inbox", [l], "Gmail")\nl = List([a])\na = Item("Lunch?", "Ana", "10:42")',
 ].join("\n");

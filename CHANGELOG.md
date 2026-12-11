@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **Cards.** `CardSpec`: a fixed set of eleven components (`Card`, `Section`, `Stat`, `Table`, `List`, `Item`, `Message`, `Event`, `File`, `Callout`, `Link`), drawn by the connector from typed data with no model involved. Builders (`card`, `section`, `stat`, ...), `cleanCard`, and `toText`, `toCardHtml` (with `CARD_CSS`) and `toOpenUILang`.
+- Every tool of the six API apps draws a card: reads draw their answer, writes draw a preview for their approval and a "Done" card. `ApiTool` gains optional `card(result, input)` and `preview(input)`.
+- `call()` returns `card` with an `ok` answer when the tool has one, and `request.preview` with `needs_approval`. `tools()` adds `hasCard`. `getApproval()` adds `preview`. `cardForResult(result)` gives a card for any status.
+- The approval page shows the preview card, with the exact request as JSON under it, open when the card had to cut anything. `getApproval()` adds `complete` and `reviewable`; a request too long to show in full (over 200,000 characters) cannot be approved on the page.
+- **MCP Apps.** The gateway serves one UI resource, `ui://sochen-connector/card` (`text/html;profile=mcp-app`, about 16 KB, no dependencies inside), names it in `_meta.ui.resourceUri` of every tool with a card, and puts the card in each result's `_meta["sochen-connector/card"]`, which the model does not read. The resource is self-contained, asks for no domains, and cannot call tools or approve.
+- `cardLibrarySpec` (the components as an OpenUI library spec) and `cardPrompt` (the grammar in under 250 tokens) for hosts that use OpenUI Lang.
+- `npm run cards:build` rebuilds the card app; `-- --check` verifies the committed one, and CI runs it.
+
+### Changed
+
+- The gateway declares the `resources` capability, and its default version is 0.6.0.
+- The approval page prints up to 200,000 characters of the exact request (was 3,000), and its policy adds `form-action 'self'`. Every page's policy adds `base-uri 'none'`.
+- Card links need a host name with a dot.
+
 ## 0.5.0
 
 ### Added

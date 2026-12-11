@@ -1,8 +1,8 @@
 {
   "name": "sochen-connector",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": false,
-  "description": "Add connectors to any agentic app: a curated catalog of MCP servers and API apps (Gmail, Calendar, Drive, Sheets, Outlook, Slack), OAuth sign-in with your own or each person's client, an approval policy, an audit log, a plain SDK, an MCP gateway and an eve adapter.",
+  "description": "Add connectors to any agentic app: a curated catalog of MCP servers and API apps (Gmail, Calendar, Drive, Sheets, Outlook, Slack), OAuth sign-in with your own or each person's client, an approval policy, an audit log, a plain SDK, an MCP gateway that is also an MCP Apps server, cards drawn from data for every result and approval, and an eve adapter.",
   "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=22" },
