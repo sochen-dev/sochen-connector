@@ -4,6 +4,8 @@ import { CARD_CSS } from "./view.js";
 
 /** The one UI resource the gateway serves: the card app. */
 export const CARD_RESOURCE_URI = "ui://sochen-connector/card";
+/** Where a gateway result carries its card: in `_meta`, which hosts give the app and not the model. */
+export const CARD_RESULT_META_KEY = "sochen-connector/card";
 /** The MIME type MCP Apps hosts expect for an HTML app. */
 export const CARD_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app";
 

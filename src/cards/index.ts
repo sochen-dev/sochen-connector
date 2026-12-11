@@ -5,4 +5,4 @@ export { toText } from "./text.js";
 export { CARD_CSS, toCardHtml } from "./html.js";
 export { cardLibrarySpec, cardPrompt } from "./library.js";
 export type { CardComponentSpec } from "./library.js";
-export { CARD_RESOURCE_CSP, CARD_RESOURCE_META, CARD_RESOURCE_MIME_TYPE, CARD_RESOURCE_URI, cardResourceHtml } from "./resource.js";
+export { CARD_RESOURCE_CSP, CARD_RESOURCE_META, CARD_RESOURCE_MIME_TYPE, CARD_RESOURCE_URI, CARD_RESULT_META_KEY, cardResourceHtml } from "./resource.js";

@@ -89,7 +89,7 @@ export function viewOf(type: string, props: Readonly<Record<string, unknown>>): 
  * One stylesheet for both renderers. Colours follow the host's theme variables when an MCP Apps host
  * provides them, and otherwise the reader's light or dark preference. No images, fonts or imports.
  */
-export const CARD_CSS = [
+export const CARD_CSS: string = /* @__PURE__ */ [
   ".sc-root{--sc-fg:var(--color-text-primary,#16181d);--sc-muted:var(--color-text-secondary,#5c6370);--sc-bg:var(--color-background-primary,#fff);--sc-soft:var(--color-background-secondary,#f5f6f8);--sc-line:var(--color-border-primary,#e2e5ea);--sc-accent:var(--color-text-info,#1d5fd1);--sc-radius:var(--border-radius-lg,12px);font:14px/1.45 var(--font-sans,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif);color:var(--sc-fg);text-align:left;-webkit-text-size-adjust:100%}",
   "@media(prefers-color-scheme:dark){.sc-root{--sc-fg:var(--color-text-primary,#eceef2);--sc-muted:var(--color-text-secondary,#a0a7b4);--sc-bg:var(--color-background-primary,#1b1d22);--sc-soft:var(--color-background-secondary,#25282f);--sc-line:var(--color-border-primary,#353944);--sc-accent:var(--color-text-info,#7fb0ff)}}",
   ".sc-root[data-theme=light]{--sc-fg:var(--color-text-primary,#16181d);--sc-muted:var(--color-text-secondary,#5c6370);--sc-bg:var(--color-background-primary,#fff);--sc-soft:var(--color-background-secondary,#f5f6f8);--sc-line:var(--color-border-primary,#e2e5ea);--sc-accent:var(--color-text-info,#1d5fd1)}",
@@ -140,4 +140,5 @@ export const CARD_CSS = [
   ".sc-link{display:inline-block;font-weight:600;border:1px solid var(--sc-line);border-radius:8px;padding:6px 12px}",
   ".sc-fallback{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:var(--sc-fg)}",
   ".sc-quiet{color:var(--sc-muted);font-size:13px}",
+  ".sc-url{overflow-wrap:anywhere;color:var(--sc-muted);font-weight:400}",
 ].join("");

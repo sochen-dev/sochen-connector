@@ -2,9 +2,8 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, McpError, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Connector } from "../connector.js";
-import { toOpenUILang } from "../cards/lang.js";
-import { CARD_RESOURCE_META, CARD_RESOURCE_MIME_TYPE, CARD_RESOURCE_URI, cardResourceHtml } from "../cards/resource.js";
-import { toText } from "../cards/text.js";
+import { CARD_RESOURCE_META, CARD_RESOURCE_MIME_TYPE, CARD_RESOURCE_URI, CARD_RESULT_META_KEY, cardResourceHtml } from "../cards/resource.js";
+import type { CardSpec } from "../cards/spec.js";
 import { cardForResult } from "../sdk/cards.js";
 import { parseToolName } from "../sdk/format.js";
 import type { CallResult, ToolDescriptor } from "../sdk/index.js";
@@ -50,24 +49,23 @@ function withApprovalArgument(t: ToolDescriptor) {
  */
 const CARD_TOOL_META = Object.freeze({ ui: Object.freeze({ resourceUri: CARD_RESOURCE_URI, visibility: Object.freeze(["model"]) }), "ui/resourceUri": CARD_RESOURCE_URI });
 
-/** The card of an answer in the two forms a host can show: OpenUI Lang for the card app, and plain text. Nothing when there is no card. */
-function drawn(result: CallResult, appName: string | undefined): { card: string; text: string } | undefined {
+/** The card of an answer, cleaned. Nothing when there is none. */
+function drawn(result: CallResult, appName: string | undefined): CardSpec | undefined {
   try {
-    const card = cardForResult(result, appName ? { appName } : {});
-    return card ? { card: toOpenUILang(card), text: toText(card) } : undefined;
+    return cardForResult(result, appName ? { appName } : {});
   } catch {
     return undefined;
   }
 }
 
-function present(result: CallResult, name: string, appName?: string): { isError?: boolean; content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown> } {
-  // `content` is what the model reads, and what a client without cards shows. `structuredContent` is for the host and the card app.
-  const view = drawn(result, appName);
-  const text = (t: string, structured: Record<string, unknown>, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: t }], ...(view || Object.keys(structured).length > 1 ? { structuredContent: { ...structured, ...view } } : {}) });
+function present(result: CallResult, name: string, appName?: string): { isError?: boolean; content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown> } {
+  // `content` is what the model reads, once. The card goes in `_meta`, which MCP Apps hosts hand to the card
+  // app and do not show the model, so the answer is not sent to the model twice and a card is never mistaken for one.
+  const card = drawn(result, appName);
+  const text = (t: string, structured: Record<string, unknown>, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: t }], ...(Object.keys(structured).length > 1 ? { structuredContent: structured } : {}), ...(card ? { _meta: { [CARD_RESULT_META_KEY]: card } } : {}) });
   switch (result.status) {
     case "ok":
-      // With a card the result rides along too, for clients that hand the model `structuredContent` in place of `content`.
-      return text(JSON.stringify(result.result), view ? { status: "ok", result: result.result } : { status: "ok" });
+      return text(JSON.stringify(result.result), { status: "ok" });
     case "needs_approval":
       // Approval is the person's, at a page on the host tied to their session: the agent can only wait and repeat the call.
       return text(
@@ -92,9 +90,9 @@ function present(result: CallResult, name: string, appName?: string): { isError?
  * message telling the agent the person must approve at a link on this host; the agent cannot approve it.
  *
  * It is also an MCP Apps server. Tools that have a card name the `ui://sochen-connector/card` resource, and
- * their results carry the card as `structuredContent.card` (OpenUI Lang) with a plain-text `text` beside
- * it, so a host that draws MCP Apps shows the card in a sandboxed iframe and any other client reads the
- * text. The card app shows and links; it cannot call tools and it cannot approve.
+ * their results carry the card (a `CardSpec`) in `_meta["sochen-connector/card"]`, so a host that draws MCP
+ * Apps shows it in a sandboxed iframe while the model reads only `content`. The card app shows and links;
+ * it cannot call tools and it cannot approve.
  */
 export function createGateway(connector: Connector, options: GatewayOptions): (request: Request) => Promise<Response> {
   const allowed = new Set(options.allowedOrigins ?? []);
