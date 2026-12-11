@@ -14,6 +14,8 @@ import { arr, clip, plain, rec, str } from "../../api/shape.js";
 import { defineApiTool, type ApiAppInput, type ApiRequest } from "../api.js";
 import { driveQuoted, googleAuth, isoDateTime, multipartRelated, seg } from "../api-kit.js";
 import { ConnectorError } from "../../types.js";
+import { callout, card, file, list, section, stat } from "../../cards/spec.js";
+import { count, cutNotice, dateText, dayOf, kindText, sizeText, textBlock } from "../../cards/kit.js";
 
 const DRIVE = "https://www.googleapis.com/auth/drive";
 const F = "/drive/v3/files";
@@ -39,6 +41,9 @@ const fileView = (f: unknown) => {
 };
 
 const textLike = (mime: string) => mime.startsWith("text/") || ["application/json", "application/xml", "application/x-yaml", "application/javascript"].includes(mime) || mime.endsWith("+json") || mime.endsWith("+xml");
+
+const fileNode = (f: any) => file({ name: f?.name, kind: [kindText(f?.type), f?.is_folder ? "" : sizeText(f?.size)].filter(Boolean).join(", "), modified: dayOf(f?.modified), link: f?.link });
+const TOP = "My Drive (top level)";
 
 export const googleDrive: ApiAppInput = {
   kind: "api",
@@ -70,6 +75,10 @@ export const googleDrive: ApiAppInput = {
         return { method: "GET", path: F, query: { q, orderBy: "modifiedTime desc", pageSize: i.max_results, pageToken: i.page_token, fields: `nextPageToken,files(${FIELDS})`, includeItemsFromAllDrives: true, ...SHARED } };
       },
       shape: (b) => ({ files: arr(rec(b)?.files).map(fileView), next_page_token: rec(b)?.nextPageToken }),
+      card: (r) => {
+        const files = arr(r?.files);
+        return card(count(files.length, "file"), [files.length ? list(files.map(fileNode), r?.next_page_token ? "More are available." : undefined) : callout("info", "Nothing found", "No file matches.")]);
+      },
     }),
     defineApiTool({
       name: "get_file_info",
@@ -78,6 +87,7 @@ export const googleDrive: ApiAppInput = {
       input: z.object({ file_id: z.string().min(1).max(200) }),
       request: (i) => ({ method: "GET", path: `${F}/${seg(i.file_id)}`, query: { fields: FIELDS, ...SHARED } }),
       shape: (b) => fileView(b),
+      card: (r) => card(r?.is_folder ? "Folder" : "File", [fileNode(r), r?.owner ? stat("Owner", r.owner) : undefined, r?.modified ? stat("Changed", dateText(r.modified)) : undefined, r?.created ? stat("Created", dateText(r.created)) : undefined, r?.description ? section("Description", [textBlock(r.description)]) : undefined]),
     }),
     defineApiTool({
       name: "read_file_text",
@@ -103,6 +113,7 @@ export const googleDrive: ApiAppInput = {
         const text = typeof b === "string" ? b : b === undefined ? "" : JSON.stringify(b);
         return { ...(rec(carry) ?? {}), text: plain(clip(text, input.max_chars)), truncated: text.length > input.max_chars };
       },
+      card: (r) => card(r?.name || "File text", [stat("Kind", kindText(r?.type)), textBlock(clip(str(r?.text) ?? "", 4000)), r?.truncated === true || (str(r?.text) ?? "").length > 4000 ? callout("info", "Only the start is shown") : undefined]),
     }),
     defineApiTool({
       name: "create_text_file",
@@ -117,6 +128,7 @@ export const googleDrive: ApiAppInput = {
       }),
       summarize: (i) => `Create ${i.as_google_doc ? "a Google Doc" : "a text file"} named "${i.name}" in Drive`,
       shape: (b) => fileView(b),
+      preview: (i) => card(i.as_google_doc ? "Create a Google Doc" : "Create a text file", [file({ name: i.name, kind: i.as_google_doc ? "Google Doc" : "Text file" }), stat("In the folder", i.folder_id || TOP), section("What it will say", [i.content ? textBlock(i.content) : callout("info", "It starts empty"), cutNotice(i.content, "text")])]),
     }),
     defineApiTool({
       name: "create_folder",
@@ -126,6 +138,7 @@ export const googleDrive: ApiAppInput = {
       request: (i) => ({ method: "POST", path: F, query: { fields: FIELDS, ...SHARED }, body: { name: i.name, mimeType: FOLDER, ...(i.parent_folder_id ? { parents: [i.parent_folder_id] } : {}) } }),
       summarize: (i) => `Create a Drive folder named "${i.name}"`,
       shape: (b) => fileView(b),
+      preview: (i) => card("Create a folder", [file({ name: i.name, kind: "Folder" }), stat("Inside", i.parent_folder_id || TOP)]),
     }),
     defineApiTool({
       name: "copy_file",
@@ -135,6 +148,7 @@ export const googleDrive: ApiAppInput = {
       request: (i) => ({ method: "POST", path: `${F}/${seg(i.file_id)}/copy`, query: { fields: FIELDS, ...SHARED }, body: { ...(i.new_name ? { name: i.new_name } : {}), ...(i.folder_id ? { parents: [i.folder_id] } : {}) } }),
       summarize: (i) => `Copy the Drive file ${i.file_id}${i.new_name ? ` as "${i.new_name}"` : ""}`,
       shape: (b) => fileView(b),
+      preview: (i) => card("Copy a file", [stat("File to copy", i.file_id), stat("Name of the copy", i.new_name || "Chosen by Drive"), stat("Copy goes into", i.folder_id || "The same folder")]),
     }),
     defineApiTool({
       name: "move_file",
@@ -146,6 +160,7 @@ export const googleDrive: ApiAppInput = {
       next: (first, i) => ({ method: "PATCH", path: `${F}/${seg(i.file_id)}`, query: { addParents: i.to_folder_id, removeParents: arr(rec(first)?.parents).filter((p): p is string => typeof p === "string").join(",") || undefined, fields: FIELDS, ...SHARED }, body: {} }),
       summarize: (i) => `Move the Drive file ${i.file_id} to folder ${i.to_folder_id}`,
       shape: (b) => fileView(b),
+      preview: (i) => card("Move a file", [stat("File or folder", i.file_id), stat("Moves into the folder", i.to_folder_id), callout("info", "It leaves the folders it is in now")]),
     }),
   ],
 };

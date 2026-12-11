@@ -11,6 +11,8 @@ import { arr, clip, plain, rec, str } from "../../api/shape.js";
 import { defineApiTool, type ApiAppInput } from "../api.js";
 import { emailAddress, googleAuth, isoDate, isoDateTime, seg, timeZone } from "../api-kit.js";
 import { ConnectorError } from "../../types.js";
+import { callout, card, event, item, link, list, section, stat, table } from "../../cards/spec.js";
+import { count, dateText, names, textBlock, whenText } from "../../cards/kit.js";
 
 const EVENTS = "https://www.googleapis.com/auth/calendar.events";
 const LIST = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
@@ -52,6 +54,9 @@ const checkWhen = (v: string | undefined) => {
   if (v !== undefined && !isoDate.safeParse(v).success && !isoDateTime.safeParse(v).success) throw new ConnectorError("input_invalid", "start and end are dates (2026-12-31) or date-times (2026-12-31T15:00:00+05:30).");
 };
 
+const eventNode = (e: any) => event({ title: e?.title, when: whenText(e?.start, e?.end, undefined, { allDay: e?.all_day === true }), where: e?.location, ...(arr(e?.guests).length ? { attendees: arr(e.guests).length } : {}), link: e?.link });
+const calendarName = (id: string) => (id === "primary" ? "Your main calendar" : id);
+
 export const googleCalendar: ApiAppInput = {
   kind: "api",
   id: "google-calendar",
@@ -72,6 +77,10 @@ export const googleCalendar: ApiAppInput = {
       input: z.object({}),
       request: () => ({ method: "GET", path: `${C}/users/me/calendarList`, query: { maxResults: 100, fields: "items(id,summary,summaryOverride,primary,accessRole,timeZone)" } }),
       shape: (b) => ({ calendars: arr(rec(b)?.items).map((c) => ({ id: rec(c)?.id, name: plain(String(rec(c)?.summaryOverride ?? rec(c)?.summary ?? "")), primary: rec(c)?.primary === true ? true : undefined, role: rec(c)?.accessRole, time_zone: rec(c)?.timeZone })) }),
+      card: (r) => {
+        const calendars = arr(r?.calendars);
+        return card(count(calendars.length, "calendar"), [list(calendars.map((c) => item(c?.name || c?.id, c?.time_zone, [c?.primary ? "main" : "", c?.role].filter(Boolean).join(", "))))]);
+      },
     }),
     defineApiTool({
       name: "list_events",
@@ -88,6 +97,10 @@ export const googleCalendar: ApiAppInput = {
       }),
       request: (i) => ({ method: "GET", path: `${C}/calendars/${seg(i.calendar_id)}/events`, query: { singleEvents: true, orderBy: "startTime", timeMin: i.time_min ?? new Date().toISOString(), timeMax: i.time_max, q: i.query, maxResults: i.max_results, pageToken: i.page_token } }),
       shape: (b) => ({ events: arr(rec(b)?.items).map(eventView), next_page_token: rec(b)?.nextPageToken }),
+      card: (r) => {
+        const events = arr(r?.events);
+        return card(count(events.length, "event"), [events.length ? list(events.map(eventNode), r?.next_page_token ? "More are available." : undefined) : callout("info", "Nothing in this window")]);
+      },
     }),
     defineApiTool({
       name: "get_event",
@@ -97,6 +110,7 @@ export const googleCalendar: ApiAppInput = {
       input: z.object({ calendar_id: calendarId, event_id: z.string().min(1).max(256) }),
       request: (i) => ({ method: "GET", path: `${C}/calendars/${seg(i.calendar_id)}/events/${seg(i.event_id)}` }),
       shape: (b) => eventView(b),
+      card: (r) => card("Event", [eventNode(r), r?.organizer ? stat("Organiser", r.organizer) : undefined, r?.description ? section("Description", [textBlock(clip(String(r.description), 1500))]) : undefined, arr(r?.guests).length ? section("Guests", [list(arr(r.guests).map((g) => item(g?.email, undefined, g?.response === "needsAction" ? "no answer yet" : g?.response)))]) : undefined, link("Join the video call", r?.video_call)]),
     }),
     defineApiTool({
       name: "check_availability",
@@ -106,6 +120,13 @@ export const googleCalendar: ApiAppInput = {
       input: z.object({ time_min: isoDateTime, time_max: isoDateTime, calendar_ids: z.array(z.string().min(1).max(256)).min(1).max(20).default(["primary"]), time_zone: timeZone.optional() }),
       request: (i) => ({ method: "POST", path: `${C}/freeBusy`, body: { timeMin: i.time_min, timeMax: i.time_max, ...(i.time_zone ? { timeZone: i.time_zone } : {}), items: i.calendar_ids.map((id) => ({ id })) } }),
       shape: (b) => ({ calendars: Object.fromEntries(Object.entries(rec(rec(b)?.calendars) ?? {}).map(([id, c]) => [id, { busy: arr(rec(c)?.busy).map((x) => ({ start: rec(x)?.start, end: rec(x)?.end })), unreadable: arr(rec(c)?.errors).length > 0 ? true : undefined }])) }),
+      card: (r, i) => {
+        const calendars = Object.entries(rec(r?.calendars) ?? {});
+        return card("Busy times", [
+          stat("Between", whenText(i.time_min, i.time_max, i.time_zone)),
+          ...calendars.map(([id, c]) => section(calendarName(id), [c?.unreadable ? callout("warning", "This calendar could not be read") : arr(c?.busy).length ? list(arr(c.busy).map((b) => item(whenText(b?.start, b?.end, i.time_zone)))) : callout("info", "Free", "Nothing is booked in this window.")])),
+        ]);
+      },
     }),
     defineApiTool({
       name: "create_event",
@@ -121,6 +142,14 @@ export const googleCalendar: ApiAppInput = {
       },
       summarize: (i) => `Create the event "${i.title}" starting ${i.start}${i.guests?.length ? ` with ${i.guests.length} guest(s) (not emailed)` : ""}`,
       shape: (b) => eventView(b),
+      preview: (i) =>
+        card("Create an event", [
+          event({ title: i.title, when: whenText(i.start, i.end, i.time_zone), where: i.location, ...(i.guests?.length ? { attendees: i.guests.length } : {}) }),
+          stat("Calendar", calendarName(i.calendar_id)),
+          i.guests?.length ? section("Guests", [list(i.guests.map((g) => item(g)))]) : undefined,
+          i.description ? section("Description", [textBlock(i.description)]) : undefined,
+          i.guests?.length ? callout("info", "Guests are not emailed", "They are added to the event, but this does not send them an invitation.") : undefined,
+        ]),
     }),
     defineApiTool({
       name: "update_event",
@@ -146,6 +175,22 @@ export const googleCalendar: ApiAppInput = {
       },
       summarize: (i) => `Change the event ${i.event_id}`,
       shape: (b) => eventView(b),
+      preview: (i) => {
+        const rows: [string, string][] = [];
+        if (i.title !== undefined) rows.push(["Title", i.title]);
+        if (i.start !== undefined) rows.push(["Starts", dateText(i.start, i.time_zone)]);
+        if (i.end !== undefined) rows.push(["Ends", dateText(i.end, i.time_zone)]);
+        if (i.time_zone !== undefined) rows.push(["Time zone", i.time_zone]);
+        if (i.location !== undefined) rows.push(["Place", i.location || "(removed)"]);
+        if (i.guests !== undefined) rows.push(["Guests", i.guests.length ? `${names(i.guests)} (replaces the whole guest list)` : "(all guests removed)"]);
+        return card("Change an event", [
+          stat("Event", i.event_id),
+          stat("Calendar", calendarName(i.calendar_id)),
+          rows.length ? table(["What changes", "New value"], rows) : undefined,
+          i.description !== undefined ? section("New description", [i.description ? textBlock(i.description) : callout("info", "The description is removed")]) : undefined,
+          rows.length || i.description !== undefined ? callout("info", "Only these change", "Everything else about the event stays. Guests are not emailed about the change.") : callout("info", "Nothing changes", "No new value was given."),
+        ]);
+      },
     }),
     defineApiTool({
       name: "respond_to_event",
@@ -162,6 +207,7 @@ export const googleCalendar: ApiAppInput = {
       },
       summarize: (i) => `Answer "${i.response}" to the event ${i.event_id}`,
       shape: (b) => eventView(b),
+      preview: (i) => card("Answer an invitation", [stat("Your answer", i.response === "accepted" ? "Accept" : i.response === "declined" ? "Decline" : "Maybe"), stat("Event", i.event_id), stat("Calendar", calendarName(i.calendar_id)), callout("info", "The organiser is not emailed", "Your answer shows on the event.")]),
     }),
   ],
 };

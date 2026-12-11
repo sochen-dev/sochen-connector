@@ -12,6 +12,8 @@ import { z } from "zod";
 import { arr, clip, decodeBase64Text, htmlToText, plain, rec, str } from "../../api/shape.js";
 import { defineApiTool, type ApiAppInput } from "../api.js";
 import { emailList, googleAuth, gmailRaw, seg } from "../api-kit.js";
+import { callout, card, file, item, list, message, section, stat, table } from "../../cards/spec.js";
+import { count, kindText, names, sizeText, textBlock } from "../../cards/kit.js";
 
 const SCOPE = "https://www.googleapis.com/auth/gmail.modify";
 const U = "/gmail/v1/users/me";
@@ -59,6 +61,11 @@ const people = z.object({ to: emailList().min(1).describe("Recipients."), cc: em
 const subject = z.string().min(1).max(300).refine((s) => !/[\r\n]/.test(s), "one line");
 const bodyText = z.string().min(1).max(50_000).describe("Plain text.");
 
+const ME = "Your Gmail account";
+/** A read message as a row of a card: long text is cut, the full text stays in the tool's answer. */
+const messageNode = (m: any, bodyMax: number, withSubject: boolean) => message({ from: m?.from, to: m?.to, cc: m?.cc, date: m?.date, subject: withSubject ? m?.subject || "(no subject)" : "", body: clip(str(m?.text) ?? "", bodyMax) });
+const attachmentsNode = (m: any) => (arr(m?.attachments).length ? section("Attachments", [list(arr(m.attachments).map((a) => file({ name: a?.filename, kind: [kindText(a?.mime_type), sizeText(a?.size)].filter(Boolean).join(", ") })))]) : undefined);
+
 export const gmail: ApiAppInput = {
   kind: "api",
   id: "gmail",
@@ -84,6 +91,11 @@ export const gmail: ApiAppInput = {
       }),
       request: (i) => ({ method: "GET", path: `${U}/threads`, query: { q: i.query, labelIds: i.label_ids, maxResults: i.max_results, pageToken: i.page_token, includeSpamTrash: i.include_spam_trash || undefined } }),
       shape: (b) => ({ threads: arr(rec(b)?.threads).map((t) => ({ id: rec(t)?.id, snippet: plain(clip(str(rec(t)?.snippet) ?? "", 300)) })), next_page_token: rec(b)?.nextPageToken, estimated_total: rec(b)?.resultSizeEstimate }),
+      card: (r, i) => {
+        const threads = arr(r?.threads);
+        const notes = [typeof r?.estimated_total === "number" && r.estimated_total > threads.length ? `About ${r.estimated_total} in all.` : "", r?.next_page_token ? "More are available." : ""].filter(Boolean).join(" ");
+        return card(i.query ? `Mail matching "${clip(i.query, 80)}"` : "Recent mail", [threads.length ? list(threads.map((t) => item(htmlToText(str(t?.snippet) ?? "", 300) || "(no preview)")), notes) : callout("info", "Nothing found", "No conversation matches.")]);
+      },
     }),
     defineApiTool({
       name: "open_thread",
@@ -97,6 +109,11 @@ export const gmail: ApiAppInput = {
         const each = Math.max(1000, Math.floor(30_000 / Math.max(1, kept.length)));
         return { thread_id: rec(b)?.id, total_messages: all.length, messages: kept.map((m) => messageView(m, each)) };
       },
+      card: (r) => {
+        const messages = arr(r?.messages);
+        const total = typeof r?.total_messages === "number" ? r.total_messages : messages.length;
+        return card(str(messages[0]?.subject) || "Conversation", [list(messages.map((m) => messageNode(m, 1200, false)), total > messages.length ? `Showing the newest ${messages.length} of ${total} messages.` : count(messages.length, "message"))]);
+      },
     }),
     defineApiTool({
       name: "open_message",
@@ -105,6 +122,7 @@ export const gmail: ApiAppInput = {
       input: z.object({ message_id: z.string().min(1).max(100) }),
       request: (i) => ({ method: "GET", path: `${U}/messages/${seg(i.message_id)}`, query: { format: "full" } }),
       shape: (b) => messageView(b, 20_000),
+      card: (r) => card("Message", [messageNode(r, 6000, true), attachmentsNode(r)]),
     }),
     defineApiTool({
       name: "fetch_attachment",
@@ -121,6 +139,7 @@ export const gmail: ApiAppInput = {
         const text = bytes.toString("utf8");
         return { size: bytes.length, text: plain(clip(text, input.max_chars)), truncated: text.length > input.max_chars };
       },
+      card: (r) => card("Attachment", [stat("Size", sizeText(r?.size)), typeof r?.text === "string" ? textBlock(clip(r.text, 4000)) : callout("info", "Not a text file", "Its content is not shown."), typeof r?.text === "string" && (r.truncated === true || r.text.length > 4000) ? callout("info", "Only the start is shown") : undefined]),
     }),
     defineApiTool({
       name: "list_labels",
@@ -129,6 +148,10 @@ export const gmail: ApiAppInput = {
       input: z.object({}),
       request: () => ({ method: "GET", path: `${U}/labels` }),
       shape: (b) => ({ labels: arr(rec(b)?.labels).map((l) => ({ id: rec(l)?.id, name: rec(l)?.name, type: rec(l)?.type })) }),
+      card: (r) => {
+        const labels = arr(r?.labels);
+        return card(count(labels.length, "label"), [table(["Label", "Kind", "Id"], labels.slice(0, 60).map((l) => [l?.name, l?.type === "system" ? "Gmail's own" : "Yours", l?.id]), labels.length > 60 ? `Showing 60 of ${labels.length} labels.` : undefined)]);
+      },
     }),
     defineApiTool({
       name: "save_draft",
@@ -137,6 +160,7 @@ export const gmail: ApiAppInput = {
       input: people.extend({ subject, body: bodyText, thread_id: z.string().max(100).optional().describe("Put the draft in this existing conversation.") }),
       request: (i) => ({ method: "POST", path: `${U}/drafts`, body: { message: { raw: gmailRaw({ to: i.to, cc: i.cc, bcc: i.bcc, subject: i.subject, body: i.body }), ...(i.thread_id ? { threadId: i.thread_id } : {}) } } }),
       shape: (b) => ({ draft_id: rec(b)?.id, message_id: rec(rec(b)?.message)?.id, thread_id: rec(rec(b)?.message)?.threadId }),
+      preview: (i) => card("Save a draft", [message({ from: ME, to: names(i.to), cc: names(i.cc), bcc: names(i.bcc), subject: i.subject, body: i.body }), i.thread_id ? stat("In the conversation", i.thread_id) : undefined, callout("info", "Nothing is sent", "The draft is saved in Gmail.")]),
     }),
     defineApiTool({
       name: "update_draft",
@@ -145,6 +169,7 @@ export const gmail: ApiAppInput = {
       input: people.extend({ draft_id: z.string().min(1).max(100), subject, body: bodyText }),
       request: (i) => ({ method: "PUT", path: `${U}/drafts/${seg(i.draft_id)}`, body: { message: { raw: gmailRaw({ to: i.to, cc: i.cc, bcc: i.bcc, subject: i.subject, body: i.body }) } } }),
       shape: (b) => ({ draft_id: rec(b)?.id, message_id: rec(rec(b)?.message)?.id }),
+      preview: (i) => card("Replace a draft", [stat("Draft", i.draft_id), message({ from: ME, to: names(i.to), cc: names(i.cc), bcc: names(i.bcc), subject: i.subject, body: i.body }), callout("info", "Nothing is sent", "What the draft says now is replaced with this.")]),
     }),
     defineApiTool({
       name: "send_draft",
@@ -154,6 +179,7 @@ export const gmail: ApiAppInput = {
       request: (i) => ({ method: "POST", path: `${U}/drafts/send`, body: { id: i.draft_id } }),
       summarize: (i) => `Send the saved Gmail draft ${i.draft_id} (open it under Drafts in Gmail to check it first)`,
       shape: (b) => ({ sent: true, message_id: rec(b)?.id, thread_id: rec(b)?.threadId }),
+      preview: (i) => card("Send a saved draft", [stat("Draft", i.draft_id), callout("warning", "The draft's text is not shown here", "This sends the draft exactly as it is saved in Gmail. Open it under Drafts in Gmail to check who it goes to and what it says.")]),
     }),
     defineApiTool({
       name: "send_message",
@@ -163,6 +189,7 @@ export const gmail: ApiAppInput = {
       request: (i) => ({ method: "POST", path: `${U}/messages/send`, body: { raw: gmailRaw({ to: i.to, cc: i.cc, bcc: i.bcc, subject: i.subject, body: i.body }) } }),
       summarize: (i) => `Send an email to ${i.to.join(", ")}${i.cc?.length ? ` (cc ${i.cc.join(", ")})` : ""}${i.bcc?.length ? ` (bcc ${i.bcc.length})` : ""}: "${i.subject}"`,
       shape: (b) => ({ sent: true, message_id: rec(b)?.id, thread_id: rec(b)?.threadId }),
+      preview: (i) => card("Send an email", [message({ from: ME, to: names(i.to), cc: names(i.cc), bcc: names(i.bcc), subject: i.subject, body: i.body })]),
     }),
     defineApiTool({
       name: "reply_to_message",
@@ -184,6 +211,7 @@ export const gmail: ApiAppInput = {
       },
       summarize: (i) => `Reply${i.reply_all ? " to everyone" : ""} to message ${i.message_id}`,
       shape: (b) => ({ sent: true, message_id: rec(b)?.id, thread_id: rec(b)?.threadId }),
+      preview: (i) => card(i.reply_all ? "Reply to everyone" : "Reply to an email", [stat("In reply to message", i.message_id), message({ from: ME, to: i.reply_all ? "Everyone on the original message" : "Whoever the original message asks replies to go to", body: i.body }), callout("warning", "The recipients are not shown here", "The addresses and the subject are read from the original message when this runs. Open that message in Gmail to check who will get the reply.")]),
     }),
     defineApiTool({
       name: "change_labels",
@@ -192,6 +220,7 @@ export const gmail: ApiAppInput = {
       input: z.object({ message_id: z.string().min(1).max(100), add_label_ids: z.array(z.string().max(100)).max(10).optional(), remove_label_ids: z.array(z.string().max(100)).max(10).optional() }),
       request: (i) => ({ method: "POST", path: `${U}/messages/${seg(i.message_id)}/modify`, body: { addLabelIds: i.add_label_ids ?? [], removeLabelIds: i.remove_label_ids ?? [] } }),
       shape: (b) => ({ message_id: rec(b)?.id, labels: rec(b)?.labelIds }),
+      preview: (i) => card("Change labels on a message", [stat("Message", i.message_id), stat("Add", names(i.add_label_ids) || "Nothing"), stat("Remove", names(i.remove_label_ids) || "Nothing")]),
     }),
     defineApiTool({
       name: "move_to_trash",
@@ -200,6 +229,7 @@ export const gmail: ApiAppInput = {
       input: z.object({ message_id: z.string().min(1).max(100) }),
       request: (i) => ({ method: "POST", path: `${U}/messages/${seg(i.message_id)}/trash` }),
       shape: (b) => ({ message_id: rec(b)?.id, trashed: true }),
+      preview: (i) => card("Move a message to the trash", [stat("Message", i.message_id), callout("info", "It can be restored", "It stays in the trash for about 30 days. Nothing is deleted for good.")]),
     }),
   ],
 };

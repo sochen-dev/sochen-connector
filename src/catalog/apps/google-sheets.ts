@@ -13,6 +13,8 @@ import { z } from "zod";
 import { arr, clip, plain, rec, str } from "../../api/shape.js";
 import { defineApiTool, type ApiAppInput } from "../api.js";
 import { driveQuoted, googleAuth, seg } from "../api-kit.js";
+import { callout, card, file, list, section, stat, table } from "../../cards/spec.js";
+import { count, dayOf, gridTable } from "../../cards/kit.js";
 
 const SHEETS = "https://www.googleapis.com/auth/spreadsheets";
 const DRIVE_META = "https://www.googleapis.com/auth/drive.metadata.readonly";
@@ -41,6 +43,9 @@ function grid(values: unknown) {
   return { rows: out, truncated: cut || undefined };
 }
 
+/** Whether a range starts at row 1, where a sheet's column titles usually are. */
+const startsAtTop = (a1: unknown) => typeof a1 === "string" && (!a1.includes("!") || /![A-Za-z]*1?(:|$)/.test(a1.replace(/\$/g, "")));
+
 export const googleSheets: ApiAppInput = {
   kind: "api",
   id: "google-sheets",
@@ -67,6 +72,10 @@ export const googleSheets: ApiAppInput = {
         query: { q: ["mimeType = 'application/vnd.google-apps.spreadsheet'", "trashed = false", i.name_contains && `name contains ${driveQuoted(i.name_contains)}`].filter(Boolean).join(" and "), orderBy: "modifiedTime desc", pageSize: i.max_results, fields: "files(id,name,modifiedTime,webViewLink)", supportsAllDrives: true, includeItemsFromAllDrives: true },
       }),
       shape: (b) => ({ spreadsheets: arr(rec(b)?.files).map((f) => ({ id: rec(f)?.id, name: plain(clip(str(rec(f)?.name) ?? "", 300)), modified: rec(f)?.modifiedTime, link: rec(f)?.webViewLink })) }),
+      card: (r) => {
+        const found = arr(r?.spreadsheets);
+        return card(count(found.length, "spreadsheet"), [found.length ? list(found.map((f) => file({ name: f?.name, kind: "Google Sheet", modified: dayOf(f?.modified), link: f?.link }))) : callout("info", "Nothing found")]);
+      },
     }),
     defineApiTool({
       name: "get_spreadsheet_info",
@@ -76,6 +85,7 @@ export const googleSheets: ApiAppInput = {
       input: z.object({ spreadsheet_id: id }),
       request: (i) => ({ method: "GET", path: `${S}/${seg(i.spreadsheet_id)}`, query: { fields: "properties.title,sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))" } }),
       shape: (b) => ({ title: plain(str(rec(rec(b)?.properties)?.title) ?? ""), tabs: arr(rec(b)?.sheets).map((s) => ({ id: rec(rec(s)?.properties)?.sheetId, name: plain(String(rec(rec(s)?.properties)?.title ?? "")), rows: rec(rec(rec(s)?.properties)?.gridProperties)?.rowCount, columns: rec(rec(rec(s)?.properties)?.gridProperties)?.columnCount })) }),
+      card: (r) => card(r?.title || "Spreadsheet", [table(["Tab", "Rows", "Columns"], arr(r?.tabs).map((t) => [t?.name, t?.rows, t?.columns]))]),
     }),
     defineApiTool({
       name: "read_ranges",
@@ -85,6 +95,11 @@ export const googleSheets: ApiAppInput = {
       input: z.object({ spreadsheet_id: id, ranges: z.array(range).min(1).max(10), as_shown: z.boolean().default(true).describe("true: values as the sheet displays them; false: raw numbers and formulas' results.") }),
       request: (i) => ({ method: "GET", path: `${S}/${seg(i.spreadsheet_id)}/values:batchGet`, query: { ranges: i.ranges, valueRenderOption: i.as_shown ? "FORMATTED_VALUE" : "UNFORMATTED_VALUE", majorDimension: "ROWS" } }),
       shape: (b) => ({ ranges: arr(rec(b)?.valueRanges).map((r) => ({ range: rec(r)?.range, ...grid(rec(r)?.values) })) }),
+      card: (r) => {
+        const ranges = arr(r?.ranges);
+        const one = (x: any) => [arr(x?.rows).length ? gridTable(arr(x.rows), { header: startsAtTop(x?.range) }) : callout("info", "No values here"), x?.truncated ? callout("info", "Cut to about 5000 cells", "Ask for a smaller range to see the rest.") : undefined];
+        return ranges.length === 1 ? card(str(ranges[0]?.range) || "Range", one(ranges[0])) : card(count(ranges.length, "range"), ranges.map((x) => section(str(x?.range) || "Range", one(x))));
+      },
     }),
     defineApiTool({
       name: "append_rows",
@@ -95,6 +110,7 @@ export const googleSheets: ApiAppInput = {
       request: (i) => ({ method: "POST", path: `${S}/${seg(i.spreadsheet_id)}/values/${seg(i.range)}:append`, query: { valueInputOption: "RAW", insertDataOption: "INSERT_ROWS" }, body: { majorDimension: "ROWS", values: i.rows } }),
       summarize: (i) => `Add ${i.rows.length} row(s) to ${i.range} in spreadsheet ${i.spreadsheet_id}`,
       shape: (b) => ({ updated_range: rec(rec(b)?.updates)?.updatedRange, rows_added: rec(rec(b)?.updates)?.updatedRows }),
+      preview: (i) => card("Add rows to a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("After the data in", i.range), stat("Rows to add", i.rows.length), gridTable(i.rows), callout("info", "Stored as text", "A value such as =SUM(A1:A3) stays text. It does not become a formula.")]),
     }),
     defineApiTool({
       name: "update_values",
@@ -105,6 +121,7 @@ export const googleSheets: ApiAppInput = {
       request: (i) => ({ method: "PUT", path: `${S}/${seg(i.spreadsheet_id)}/values/${seg(i.range)}`, query: { valueInputOption: "RAW" }, body: { range: i.range, majorDimension: "ROWS", values: i.rows } }),
       summarize: (i) => `Overwrite ${i.range} in spreadsheet ${i.spreadsheet_id} with ${i.rows.length} row(s)`,
       shape: (b) => ({ updated_range: rec(b)?.updatedRange, cells_updated: rec(b)?.updatedCells }),
+      preview: (i) => card("Overwrite cells in a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("Cells", i.range), stat("Rows", i.rows.length), gridTable(i.rows), callout("warning", "What is in these cells now is replaced", "Values are stored as text, never as formulas.")]),
     }),
   ],
 };

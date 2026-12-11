@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { CardSpec } from "../cards/spec.js";
 import type { Risk } from "../types.js";
 
 /** Query values a request builder may set. `undefined` entries are skipped; arrays repeat the key. */
@@ -57,6 +58,17 @@ export interface ApiTool<I = any> {
   readonly shape?: (body: unknown, ctx: ShapeContext<I>) => unknown;
   /** One line for the approval page, in plain words ("Send an email to a@b.example"). Shown to the person, never logged. */
   readonly summarize?: (input: I) => string;
+  /**
+   * Draws the tool's answer as a card: `result` is what `shape` returned (already cut to size and with the
+   * token removed), `input` what the tool was called with. No model is involved; return undefined for no card.
+   */
+  readonly card?: (result: any, input: I) => CardSpec | undefined;
+  /**
+   * For tools that need approval: a card that shows exactly what will happen, drawn from the validated input
+   * the approval is bound to and nothing else. Say what the input does not show (a saved draft's text, who a
+   * reply goes to) instead of guessing. Without one, the person is shown every field of the input by name.
+   */
+  readonly preview?: (input: I) => CardSpec;
 }
 
 /** Declares a tool with its input type inferred from the schema. */

@@ -11,6 +11,8 @@ export type { ProviderHelp } from "./catalog/providers.js";
 export { createToolRunner, jsonSchemaOf, parseToolName, toAiSdkTools, toAnthropicTools, toOpenAITools } from "./sdk/format.js";
 export type { ToolRunnerOptions } from "./sdk/format.js";
 export type { AppListing, AppStatus, ApprovalRequest, CallArgs, CallResult, JsonSchema, ToolDescriptor } from "./sdk/index.js";
+export { cardForResult } from "./sdk/cards.js";
+export * from "./cards/index.js";
 export { createGateway } from "./gateway/index.js";
 export type { GatewayOptions } from "./gateway/index.js";
 export { clip, decodeBase64Text, encodeBase64Url, htmlToText } from "./api/shape.js";

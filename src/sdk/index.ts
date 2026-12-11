@@ -10,6 +10,9 @@ import type { Connector } from "../connector.js";
 import { applyCredential, finalize, providerCode, readAnswer, resolveRequest, toolOf } from "../api/run.js";
 import { clip, plain } from "../api/shape.js";
 import { categoryOf } from "../catalog/categories.js";
+import type { CardSpec } from "../cards/spec.js";
+import { fieldsPreview } from "../cards/kit.js";
+import { cardOfRun, hasCard, previewOf } from "./cards.js";
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -24,6 +27,8 @@ export interface ToolDescriptor {
   readonly risk: Risk;
   readonly kind: "api" | "connect";
   readonly inputSchema: JsonSchema;
+  /** Whether a call can come back with a card: the tool draws its answer, or it changes something and so comes with a preview. */
+  readonly hasCard: boolean;
 }
 
 export interface ApprovalRequest {
@@ -36,10 +41,15 @@ export interface ApprovalRequest {
   /** Where the person approves: this host's own page, tied to their session. */
   readonly approveUrl: string;
   readonly expiresAt: number;
+  /**
+   * Exactly what will happen, as a card: drawn by the connector from the input this approval is bound to,
+   * never from anything the model wrote about it. Show it in your own approval UI.
+   */
+  readonly preview: CardSpec;
 }
 
 export type CallResult =
-  | { readonly status: "ok"; readonly result: unknown; readonly truncated?: boolean }
+  | { readonly status: "ok"; readonly result: unknown; readonly truncated?: boolean; /** The answer as a card, when the tool has one. Drawn from the data; no model wrote it. */ readonly card?: CardSpec }
   | { readonly status: "needs_approval"; readonly request: ApprovalRequest }
   | { readonly status: "needs_sign_in"; readonly app: string; readonly url: string; readonly expiresAt: number }
   | { readonly status: "needs_setup"; readonly app: string; readonly url: string }
@@ -73,6 +83,8 @@ export interface AppListing {
 }
 
 const APPROVAL_TTL_MS = 15 * 60_000;
+/** How much of the exact input the approval page prints as JSON under the preview. */
+const DETAILS_MAX = 20_000;
 const b64u = (n: number) => randomBytes(n).toString("base64url");
 
 /** Keys sorted, so the same arguments always give the same text. */
@@ -101,7 +113,7 @@ export class Sdk {
   }
 
   private descriptor(app: ApiApp, t: ApiTool): ToolDescriptor {
-    return { app: app.id, tool: t.name, name: `${app.id}__${t.name}`, description: t.description, risk: t.risk, kind: "api", inputSchema: inputJsonSchema(t) };
+    return { app: app.id, tool: t.name, name: `${app.id}__${t.name}`, description: t.description, risk: t.risk, kind: "api", inputSchema: inputJsonSchema(t), hasCard: hasCard(t) };
   }
 
   /** The tools this person can use right now: those of the apps they have connected. With `connect`, one `connect_<app>` pseudo-tool per app they could still connect. */
@@ -115,7 +127,7 @@ export class Sdk {
     }
     if (opts.connect) {
       for (const row of await this.available(principal)) {
-        if (row.status === "available") out.push({ app: row.id, tool: "connect", name: `connect_${row.id}`, description: `Connect ${row.name} for the person you are helping. Returns a sign-in link for them to open.`, risk: "read", kind: "connect", inputSchema: { type: "object", properties: {}, additionalProperties: false } });
+        if (row.status === "available") out.push({ app: row.id, tool: "connect", name: `connect_${row.id}`, description: `Connect ${row.name} for the person you are helping. Returns a sign-in link for them to open.`, risk: "read", kind: "connect", inputSchema: { type: "object", properties: {}, additionalProperties: false }, hasCard: false });
       }
     }
     return out;
@@ -231,7 +243,7 @@ export class Sdk {
       expiresAt: now + APPROVAL_TTL_MS,
     });
     await this.kit.audit.write({ type: "approval_requested", principal, appId: app.id, tool: tool.name, risk });
-    return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk, summary, approveUrl: this.approveUrl(id), expiresAt: now + APPROVAL_TTL_MS } };
+    return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk, summary, approveUrl: this.approveUrl(id), expiresAt: now + APPROVAL_TTL_MS, preview: previewOf(app, tool, tool.name, input) } };
   }
 
   /** Uses up an approval for this exact call. Returns undefined when the call may go ahead, else what to answer. */
@@ -247,22 +259,29 @@ export class Sdk {
     }
     // The approval is for these arguments and no others.
     if (held.tool !== tool.name || held.input !== canonicalJson(input)) return invalid;
-    if (rec.status === "pending") return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk: rec.risk, summary: held.summary, approveUrl: this.approveUrl(id), expiresAt: rec.expiresAt } };
+    // The preview is drawn again from the input, which has just been checked against the sealed one.
+    if (rec.status === "pending") return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk: rec.risk, summary: held.summary, approveUrl: this.approveUrl(id), expiresAt: rec.expiresAt, preview: previewOf(app, tool, tool.name, input) } };
     if (rec.status === "denied") return { status: "denied", reason: "person_declined" };
     if (rec.status !== "approved") return invalid;
     // Single use: only one caller moves it from approved to used.
     return (await this.kit.store.transitionApproval(principal, id, ["approved"], "used", this.kit.now())) ? undefined : invalid;
   }
 
-  /** What the approval page shows the person. Only that person (by principal) can read it. */
-  async getApproval(principal: Principal, id: string): Promise<{ id: string; app: string; appName: string; tool: string; risk: Risk; summary: string; details: string; status: "pending" | "approved" | "denied" | "used" | "expired"; expiresAt: number } | undefined> {
+  /**
+   * What the approval page shows the person. Only that person (by principal) can read it. `preview` is
+   * drawn here from the sealed input the approval is bound to, so it cannot differ from what will run;
+   * `details` is that same input as JSON.
+   */
+  async getApproval(principal: Principal, id: string): Promise<{ id: string; app: string; appName: string; tool: string; risk: Risk; summary: string; details: string; preview: CardSpec; status: "pending" | "approved" | "denied" | "used" | "expired"; expiresAt: number } | undefined> {
     assertPrincipal(principal);
     const rec = typeof id === "string" && id.length <= 64 ? await this.kit.store.getApproval(principal, id) : undefined;
     const app = rec ? this.c.catalog.find((a) => a.id === rec.appId) : undefined;
     if (!rec || !app) return undefined;
     try {
       const held = JSON.parse(this.kit.sealer.open("approval", this.fields(principal, rec.appId, id), rec.sealed)) as { input: string; summary: string };
-      return { id, app: app.id, appName: app.name, tool: rec.tool, risk: rec.risk, summary: held.summary, details: clip(JSON.stringify(JSON.parse(held.input), null, 2), 3000), status: this.kit.now() >= rec.expiresAt ? "expired" : rec.status, expiresAt: rec.expiresAt };
+      const input: unknown = JSON.parse(held.input);
+      const preview = app.kind === "api" ? previewOf(app, toolOf(app, rec.tool), rec.tool, input) : fieldsPreview(held.summary, app.name, input);
+      return { id, app: app.id, appName: app.name, tool: rec.tool, risk: rec.risk, summary: held.summary, details: clip(JSON.stringify(input, null, 2), DETAILS_MAX), preview, status: this.kit.now() >= rec.expiresAt ? "expired" : rec.status, expiresAt: rec.expiresAt };
     } catch {
       return undefined;
     }
@@ -367,7 +386,9 @@ export class Sdk {
       }
       const out = finalize(shaped ?? { ok: true }, token);
       await audit("ok");
-      return { status: "ok", result: out.result, ...(out.truncated ? { truncated: true } : {}) };
+      // Drawn from the answer as the caller gets it: shaped, cut to size, the token already taken out.
+      const card = cardOfRun(app, tool, out.result, input, out.truncated);
+      return { status: "ok", result: out.result, ...(out.truncated ? { truncated: true } : {}), ...(card ? { card } : {}) };
     }
   }
 }
