@@ -1,7 +1,7 @@
 import { plain } from "../api/shape.js";
 import type { ApiApp, ApiTool } from "../catalog/api.js";
 import { fieldsPreview } from "../cards/kit.js";
-import { callout, card, cleanCard, httpsUrl, link, type CardSpec } from "../cards/spec.js";
+import { callout, card, cleanCard, cleanCardReport, httpsUrl, link, type CardSpec } from "../cards/spec.js";
 import type { CallResult } from "./index.js";
 
 const words = (name: string) => {
@@ -24,18 +24,30 @@ function hiddenCharacters(value: unknown, depth = 0): number {
  * so when the input holds characters that cannot be seen.
  */
 export function previewOf(app: ApiApp, tool: ApiTool | undefined, toolName: string, input: unknown): CardSpec {
-  let drawn: CardSpec | undefined;
+  return previewReportOf(app, tool, toolName, input).card;
+}
+
+/**
+ * `previewOf`, and whether the card shows all of the input. When something had to be cut to fit (a long
+ * text, rows, items), the card opens with a warning and `complete` is false, so a page shows the exact
+ * request as well.
+ */
+export function previewReportOf(app: ApiApp, tool: ApiTool | undefined, toolName: string, input: unknown): { card: CardSpec; complete: boolean } {
+  let drawn: { card: CardSpec; cut: boolean } | undefined;
   if (tool?.preview) {
     try {
-      drawn = cleanCard(tool.preview(input));
+      drawn = cleanCardReport(tool.preview(input));
     } catch {
       drawn = undefined;
     }
   }
-  const base = drawn && drawn.children.length > 0 ? drawn : cleanCard(fieldsPreview(words(toolName), app.name, input))!;
+  const base = drawn && drawn.card.children.length > 0 ? drawn : cleanCardReport(fieldsPreview(words(toolName), app.name, input))!;
   const hidden = hiddenCharacters(input);
-  const warn = hidden > 0 ? [callout("warning", "Hidden characters", `This holds ${hidden} invisible or direction-changing character${hidden === 1 ? "" : "s"} that cannot be shown here. They are sent as well.`)] : [];
-  return cleanCard({ ...base, source: app.name, children: [...warn, ...base.children] })!;
+  const warn = [
+    hidden > 0 ? callout("warning", "Hidden characters", `This holds ${hidden} invisible or direction-changing character${hidden === 1 ? "" : "s"} that cannot be shown here. They are sent as well.`) : undefined,
+    base.cut ? callout("warning", "Not all of it fits here", "Some text, rows or items are cut short in this card. The exact request has all of it: read it before you approve.") : undefined,
+  ].filter((n) => n !== undefined);
+  return { card: cleanCard({ ...base.card, source: app.name, children: [...warn, ...base.card.children] })!, complete: !base.cut };
 }
 
 /** The card of a call that ran: the tool's own drawing of its answer, or, for anything that changed something, what was done. */

@@ -140,12 +140,13 @@ export function cutNotice(text: unknown, what: string, max: number = CARD_LIMITS
 export function gridTable(rows: readonly (readonly unknown[])[], opts: { header?: boolean } = {}): CardNode {
   const widest = rows.reduce((n, r) => Math.max(n, r.length), 0);
   const cols = Math.min(widest, CARD_LIMITS.columns);
-  const head = opts.header && rows.length > 1 ? rows[0]!.slice(0, cols) : [];
-  const body = (head.length ? rows.slice(1) : rows).slice(0, CARD_LIMITS.rows);
+  const head = opts.header && rows.length > 1 ? rows[0]! : [];
+  // Everything goes in: the card is cut to its limits when it is cleaned, which notes that it was.
+  const body = head.length ? rows.slice(1) : rows;
   const total = head.length ? rows.length - 1 : rows.length;
   const long = body.some((r) => r.some((c) => typeof c === "string" && c.length > CARD_LIMITS.cell));
-  const notes = [total > body.length ? `Showing ${body.length} of ${total} rows.` : `${count(total, "row")}.`, widest > cols ? `Showing ${cols} of ${widest} columns.` : "", long ? "Long cells are cut." : ""].filter(Boolean);
-  return table(head.map((c) => (c === null || c === undefined ? "" : String(c))), body.map((r) => r.slice(0, cols)), notes.join(" "));
+  const notes = [total > CARD_LIMITS.rows ? `Showing ${CARD_LIMITS.rows} of ${total} rows.` : `${count(total, "row")}.`, widest > cols ? `Showing ${cols} of ${widest} columns.` : "", long ? "Long cells are cut." : ""].filter(Boolean);
+  return table(head.map((c) => (c === null || c === undefined ? "" : String(c))), body, notes.join(" "));
 }
 
 /**
@@ -156,10 +157,11 @@ export function fieldsPreview(title: string, source: string, input: unknown): Ca
   const entries = input && typeof input === "object" && !Array.isArray(input) ? Object.entries(input as Record<string, unknown>) : [["input", input] as [string, unknown]];
   const short: [string, string][] = [];
   const long: CardNode[] = [];
-  for (const [key, value] of entries.slice(0, 40)) {
+  for (const [key, value] of entries) {
     if (value === undefined) continue;
     const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
-    if (text.length <= 200 && !text.includes("\n")) short.push([key, text]);
+    // A table cell is one line, so anything with a line break or a tab goes in a block of its own.
+    if (text.length <= 200 && !/[\r\n\t\u2028\u2029]/.test(text)) short.push([key, text]);
     else long.push({ type: "Section", title: key, children: [textBlock(text), cutNotice(text, key)].filter((n): n is CardNode => Boolean(n)) });
   }
   return card(title, [short.length ? table(["Field", "Value"], short) : undefined, ...long], source);

@@ -38,13 +38,13 @@ const SECURITY = {
   "referrer-policy": "no-referrer",
   "x-frame-options": "DENY",
   "x-content-type-options": "nosniff",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
 } as const;
 
 const PAGE_CSS = "body{font:16px system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#111}button{font:inherit;padding:.6rem 1.2rem;border-radius:.5rem;border:1px solid #111;background:#111;color:#fff;cursor:pointer}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}button{background:#eee;color:#111;border-color:#eee}}";
 
 /** What the approval page adds: the preview card's styles, and the exact request folded away under it. */
-const APPROVAL_CSS = `${CARD_CSS}.sc-root{margin:1rem 0}details{margin:1rem 0;font-size:14px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;max-height:24rem;overflow:auto;padding:.75rem;border:1px solid #8884;border-radius:.5rem}`;
+const APPROVAL_CSS = `${CARD_CSS}.sc-root{margin:1rem 0}.sc-link{display:inline;border:0;padding:0;font-weight:400;text-decoration:underline}details{margin:1rem 0;font-size:14px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;max-height:24rem;overflow:auto;padding:.75rem;border:1px solid #8884;border-radius:.5rem}`;
 
 function page(title: string, body: string, status: number, extra: Record<string, string | string[]> = {}, css = ""): Response {
   const headers = new Headers({ ...SECURITY, "content-type": "text/html; charset=utf-8" });
@@ -187,9 +187,9 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const n = form.get("n");
     return cookie && n && cookie === n ? form : null;
   };
-  const withNonce = (html: (nonce: string) => string, status = 200, css = ""): Response => {
+  const withNonce = (html: (nonce: string) => string, status = 200, css = "", headers: Record<string, string> = {}): Response => {
     const nonce = randomBytes(32).toString("base64url");
-    return page("Connector", html(nonce), status, { "set-cookie": setForm(nonce) }, css);
+    return page("Connector", html(nonce), status, { "set-cookie": setForm(nonce), ...headers }, css);
   };
 
   const keyPage = async (request: Request, pendingId: string, app: NonNullable<Awaited<ReturnType<Connector["inspectPending"]>>>["app"], me: Principal | null): Promise<Response> => {
@@ -302,10 +302,15 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
           const open = a.status === "pending";
           const verdict = open ? "" : `<p><strong>${a.status === "approved" ? "Approved. The assistant can go ahead." : a.status === "denied" ? "Declined." : a.status === "used" ? "Already done." : "This request has expired."}</strong></p>`;
           const exact = `<pre>${esc(a.details)}</pre>`;
-          return `<h1>Approve this?</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>The assistant wants to do this in <strong>${esc(a.appName)}</strong> (${esc(a.risk)}):</p><p><strong>${esc(a.summary)}</strong></p>${preview ? `${preview}<details><summary>The exact request</summary>${exact}</details>` : exact}${verdict}${open ? `<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><button type="submit" name="decision" value="approve">Approve</button> <button type="submit" name="decision" value="decline" style="background:transparent;color:inherit">Decline</button></form>` : ""}`;
+          // When the card had to cut something, the exact request is shown open, not folded away.
+          const details = preview ? `${preview}<details${a.complete ? "" : " open"}><summary>The exact request</summary>${exact}</details>` : exact;
+          const tooLong = a.reviewable ? "" : "<p><strong>This request is too long to show in full here, so it cannot be approved on this page.</strong></p>";
+          return `<h1>Approve this?</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>The assistant wants to do this in <strong>${esc(a.appName)}</strong> (${esc(a.risk)}):</p><p><strong>${esc(a.summary)}</strong></p>${details}${tooLong}${verdict}${open ? `<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}">${a.reviewable ? '<button type="submit" name="decision" value="approve">Approve</button> ' : ""}<button type="submit" name="decision" value="decline" style="background:transparent;color:inherit">Decline</button></form>` : ""}`;
         },
         200,
         APPROVAL_CSS,
+        // A second policy, enforced with the first: the approval form posts only to this page's own origin.
+        { "content-security-policy": "form-action 'self'" },
       );
     if (request.method === "GET") return show();
     if (request.method !== "POST") return errorPage(405);
@@ -313,6 +318,8 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     if (!form) return bad(403);
     const decision = form.get("decision");
     if (decision !== "approve" && decision !== "decline") return bad(400);
+    // Nobody approves what the page could not show them in full.
+    if (decision === "approve" && !a.reviewable) return show("This request is too long to approve here.");
     await (decision === "approve" ? connector.approve(me, id) : connector.declineApproval(me, id));
     return redirect(here);
   });

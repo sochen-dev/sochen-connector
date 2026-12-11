@@ -43,6 +43,24 @@ function grid(values: unknown) {
   return { rows: out, truncated: cut || undefined };
 }
 
+/** The column letters a write fills, from the range's first cell ("Budget!C2:D9" gives C, D, ...). */
+function columnLetters(a1: string, n: number): string[] {
+  const start = /(?:^|!)\$?([A-Za-z]{1,3})\$?\d*(?::|$)/.exec(a1)?.[1]?.toUpperCase() ?? "A";
+  let index = [...start].reduce((v, c) => v * 26 + (c.charCodeAt(0) - 64), 0) - 1;
+  const out: string[] = [];
+  for (let k = 0; k < n; k += 1, index += 1) {
+    let x = index + 1;
+    let name = "";
+    while (x > 0) {
+      name = String.fromCharCode(65 + ((x - 1) % 26)) + name;
+      x = Math.floor((x - 1) / 26);
+    }
+    out.push(name);
+  }
+  return out;
+}
+const withLetters = (a1: string, rows: readonly (readonly unknown[])[]) => gridTable([columnLetters(a1, rows.reduce((m, r) => Math.max(m, r.length), 0)), ...rows], { header: true });
+
 /** Whether a range starts at row 1, where a sheet's column titles usually are. */
 const startsAtTop = (a1: unknown) => typeof a1 === "string" && (!a1.includes("!") || /![A-Za-z]*1?(:|$)/.test(a1.replace(/\$/g, "")));
 
@@ -110,7 +128,7 @@ export const googleSheets: ApiAppInput = {
       request: (i) => ({ method: "POST", path: `${S}/${seg(i.spreadsheet_id)}/values/${seg(i.range)}:append`, query: { valueInputOption: "RAW", insertDataOption: "INSERT_ROWS" }, body: { majorDimension: "ROWS", values: i.rows } }),
       summarize: (i) => `Add ${i.rows.length} row(s) to ${i.range} in spreadsheet ${i.spreadsheet_id}`,
       shape: (b) => ({ updated_range: rec(rec(b)?.updates)?.updatedRange, rows_added: rec(rec(b)?.updates)?.updatedRows }),
-      preview: (i) => card("Add rows to a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("After the data in", i.range), stat("Rows to add", i.rows.length), gridTable(i.rows), callout("info", "Stored as text", "A value such as =SUM(A1:A3) stays text. It does not become a formula.")]),
+      preview: (i) => card("Add rows to a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("After the data in", i.range), stat("Rows to add", i.rows.length), withLetters(i.range, i.rows), callout("info", "Stored as text", "A value such as =SUM(A1:A3) stays text. It does not become a formula.")]),
     }),
     defineApiTool({
       name: "update_values",
@@ -121,7 +139,7 @@ export const googleSheets: ApiAppInput = {
       request: (i) => ({ method: "PUT", path: `${S}/${seg(i.spreadsheet_id)}/values/${seg(i.range)}`, query: { valueInputOption: "RAW" }, body: { range: i.range, majorDimension: "ROWS", values: i.rows } }),
       summarize: (i) => `Overwrite ${i.range} in spreadsheet ${i.spreadsheet_id} with ${i.rows.length} row(s)`,
       shape: (b) => ({ updated_range: rec(b)?.updatedRange, cells_updated: rec(b)?.updatedCells }),
-      preview: (i) => card("Overwrite cells in a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("Cells", i.range), stat("Rows", i.rows.length), gridTable(i.rows), callout("warning", "What is in these cells now is replaced", "Values are stored as text, never as formulas.")]),
+      preview: (i) => card("Overwrite cells in a spreadsheet", [stat("Spreadsheet", i.spreadsheet_id), stat("Cells", i.range), stat("Rows", i.rows.length), withLetters(i.range, i.rows), callout("warning", "What is in these cells now is replaced", "Values are stored as text, never as formulas.")]),
     }),
   ],
 };

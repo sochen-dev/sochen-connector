@@ -182,13 +182,15 @@ export const googleCalendar: ApiAppInput = {
         if (i.end !== undefined) rows.push(["Ends", dateText(i.end, i.time_zone)]);
         if (i.time_zone !== undefined) rows.push(["Time zone", i.time_zone]);
         if (i.location !== undefined) rows.push(["Place", i.location || "(removed)"]);
-        if (i.guests !== undefined) rows.push(["Guests", i.guests.length ? `${names(i.guests)} (replaces the whole guest list)` : "(all guests removed)"]);
+        if (i.guests !== undefined && !i.guests.length) rows.push(["Guests", "(all guests removed)"]);
         return card("Change an event", [
           stat("Event", i.event_id),
           stat("Calendar", calendarName(i.calendar_id)),
           rows.length ? table(["What changes", "New value"], rows) : undefined,
+          // One row per guest, so no address can hide at the end of a long line.
+          i.guests?.length ? section(`New guest list: ${count(i.guests.length, "guest")}`, [callout("warning", "This replaces the whole guest list", "Anyone not listed here is taken off the event."), list(i.guests.map((g) => item(g)))]) : undefined,
           i.description !== undefined ? section("New description", [i.description ? textBlock(i.description) : callout("info", "The description is removed")]) : undefined,
-          rows.length || i.description !== undefined ? callout("info", "Only these change", "Everything else about the event stays. Guests are not emailed about the change.") : callout("info", "Nothing changes", "No new value was given."),
+          rows.length || i.guests?.length || i.description !== undefined ? callout("info", "Only these change", "Everything else about the event stays. Guests are not emailed about the change.") : callout("info", "Nothing changes", "No new value was given."),
         ]);
       },
     }),

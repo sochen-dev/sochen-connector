@@ -104,17 +104,28 @@ export const CARD_LIMITS = { nodes: 200, children: 60, columns: 12, rows: 60, ce
 type Loose = string | number | boolean | null | undefined;
 const raw = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "boolean" ? String(v) : "");
 /** One line of display text: no control or direction-changing characters, no line breaks, cut to size. */
-const line = (v: unknown, max: number = CARD_LIMITS.line): string => clip(plain(raw(v)).replace(/\s*[\r\n\t\u2028\u2029]+\s*/g, " ").trim(), max);
+/** Set while `cleanCard` runs: whether it had to cut anything to fit. It runs synchronously, so one flag is enough. */
+let cutting: { cut: boolean } | undefined;
+const fit = (text: string, max: number): string => {
+  if (text.length > max && cutting) cutting.cut = true;
+  return clip(text, max);
+};
+const some = <T>(xs: readonly T[], max: number): readonly T[] => {
+  if (xs.length > max && cutting) cutting.cut = true;
+  return xs.slice(0, max);
+};
+const line = (v: unknown, max: number = CARD_LIMITS.line): string => fit(plain(raw(v)).replace(/\s*[\r\n\t\u2028\u2029]+\s*/g, " ").trim(), max);
 /** Text that keeps its line breaks. */
-const block = (v: unknown, max: number): string => clip(plain(raw(v)).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, "  "), max).trimEnd();
+const block = (v: unknown, max: number): string => fit(plain(raw(v)).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, "  "), max).trimEnd();
 const opt = (s: string): string | undefined => (s === "" ? undefined : s);
 
-/** A link a card may carry: https, no credentials, at most 2048 characters. Anything else is dropped. */
+/** A link a card may carry: https, a host name with a dot, no credentials, at most 2048 characters. Anything else is dropped. */
 export function httpsUrl(v: unknown): string | undefined {
   if (typeof v !== "string" || v.length === 0 || v.length > CARD_LIMITS.url || /[\x00-\x20\x7f]/.test(v)) return undefined;
   try {
     const u = new URL(v);
-    return u.protocol === "https:" && !u.username && !u.password && u.hostname ? u.href : undefined;
+    // A name with a dot: no bare hosts such as "localhost" or an intranet name.
+    return u.protocol === "https:" && !u.username && !u.password && /^[^.]+(\.[^.]+)+$/.test(u.hostname) ? u.href : undefined;
   } catch {
     return undefined;
   }
@@ -154,6 +165,25 @@ export function cellText(v: unknown): string {
  * every link checked. Whatever else was in the object is gone. Undefined when the value is not a card.
  */
 export function cleanCard(value: unknown): CardSpec | undefined {
+  return cleanCardReport(value)?.card;
+}
+
+/**
+ * `cleanCard`, and whether it had to cut something to fit (text, rows, columns, items or nodes). A preview
+ * that was cut says so, and the approval page then shows the exact request open.
+ */
+export function cleanCardReport(value: unknown): { card: CardSpec; cut: boolean } | undefined {
+  const outer = cutting;
+  cutting = { cut: false };
+  try {
+    const card = cleanTree(value);
+    return card ? { card, cut: cutting.cut } : undefined;
+  } finally {
+    cutting = outer;
+  }
+}
+
+function cleanTree(value: unknown): CardSpec | undefined {
   const root = obj(value);
   if (!root || root.type !== "Card") return undefined;
   const budget = { left: CARD_LIMITS.nodes };
@@ -168,7 +198,10 @@ function kids(value: unknown, allowed: ReadonlySet<string>, budget: { left: numb
   const out: CardNode[] = [];
   if (!Array.isArray(value)) return out;
   for (const v of value) {
-    if (out.length >= CARD_LIMITS.children || budget.left <= 0) break;
+    if (out.length >= CARD_LIMITS.children || budget.left <= 0) {
+      if (cutting) cutting.cut = true;
+      break;
+    }
     const o = obj(v);
     if (!o || typeof o.type !== "string" || !allowed.has(o.type)) continue;
     const node = clean(o, budget);
@@ -189,8 +222,8 @@ function clean(o: Record<string, unknown>, budget: { left: number }): CardNode |
       return { type: "Stat", label: line(o.label, 120), value: line(o.value), ...(note ? { note } : {}) };
     }
     case "Table": {
-      const columns = (Array.isArray(o.columns) ? o.columns : []).slice(0, CARD_LIMITS.columns).map((c) => line(c, 120));
-      const rows = (Array.isArray(o.rows) ? o.rows : []).slice(0, CARD_LIMITS.rows).map((r) => (Array.isArray(r) ? r : []).slice(0, CARD_LIMITS.columns).map((c) => line(cellText(c), CARD_LIMITS.cell)));
+      const columns = some(Array.isArray(o.columns) ? o.columns : [], CARD_LIMITS.columns).map((c) => line(c, 120));
+      const rows = some(Array.isArray(o.rows) ? o.rows : [], CARD_LIMITS.rows).map((r) => some(Array.isArray(r) ? r : [], CARD_LIMITS.columns).map((c) => line(cellText(c), CARD_LIMITS.cell)));
       const note = opt(line(o.note));
       return { type: "Table", columns, rows, ...(note ? { note } : {}) };
     }

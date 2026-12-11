@@ -220,7 +220,7 @@ export const gmail: ApiAppInput = {
       input: z.object({ message_id: z.string().min(1).max(100), add_label_ids: z.array(z.string().max(100)).max(10).optional(), remove_label_ids: z.array(z.string().max(100)).max(10).optional() }),
       request: (i) => ({ method: "POST", path: `${U}/messages/${seg(i.message_id)}/modify`, body: { addLabelIds: i.add_label_ids ?? [], removeLabelIds: i.remove_label_ids ?? [] } }),
       shape: (b) => ({ message_id: rec(b)?.id, labels: rec(b)?.labelIds }),
-      preview: (i) => card("Change labels on a message", [stat("Message", i.message_id), stat("Add", names(i.add_label_ids) || "Nothing"), stat("Remove", names(i.remove_label_ids) || "Nothing")]),
+      preview: (i) => card("Change labels on a message", [stat("Message", i.message_id), section("Labels to add", [i.add_label_ids?.length ? list(i.add_label_ids.map((l) => item(l))) : callout("info", "None")]), section("Labels to remove", [i.remove_label_ids?.length ? list(i.remove_label_ids.map((l) => item(l))) : callout("info", "None")])]),
     }),
     defineApiTool({
       name: "move_to_trash",

@@ -12,7 +12,7 @@ import { clip, plain } from "../api/shape.js";
 import { categoryOf } from "../catalog/categories.js";
 import type { CardSpec } from "../cards/spec.js";
 import { fieldsPreview } from "../cards/kit.js";
-import { cardOfRun, hasCard, previewOf } from "./cards.js";
+import { cardOfRun, hasCard, previewOf, previewReportOf } from "./cards.js";
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -83,8 +83,8 @@ export interface AppListing {
 }
 
 const APPROVAL_TTL_MS = 15 * 60_000;
-/** How much of the exact input the approval page prints as JSON under the preview. */
-const DETAILS_MAX = 20_000;
+/** How much of the exact input the approval page prints as JSON under the preview. A request longer than this cannot be approved there. */
+const DETAILS_MAX = 200_000;
 const b64u = (n: number) => randomBytes(n).toString("base64url");
 
 /** Keys sorted, so the same arguments always give the same text. */
@@ -230,6 +230,8 @@ export class Sdk {
       summary = `${tool.name} in ${app.name}`;
     }
     summary = clip(plain(summary), 300);
+    // What is sealed is this text, and the preview is drawn from it read back, so the two cannot differ.
+    const bound = canonicalJson(input);
     const id = b64u(16);
     await this.kit.store.insertApproval({
       id,
@@ -237,13 +239,13 @@ export class Sdk {
       appId: app.id,
       tool: tool.name,
       risk,
-      sealed: this.kit.sealer.seal("approval", this.fields(principal, app.id, id), JSON.stringify({ tool: tool.name, input: canonicalJson(input), summary })),
+      sealed: this.kit.sealer.seal("approval", this.fields(principal, app.id, id), JSON.stringify({ tool: tool.name, input: bound, summary })),
       status: "pending",
       createdAt: now,
       expiresAt: now + APPROVAL_TTL_MS,
     });
     await this.kit.audit.write({ type: "approval_requested", principal, appId: app.id, tool: tool.name, risk });
-    return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk, summary, approveUrl: this.approveUrl(id), expiresAt: now + APPROVAL_TTL_MS, preview: previewOf(app, tool, tool.name, input) } };
+    return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk, summary, approveUrl: this.approveUrl(id), expiresAt: now + APPROVAL_TTL_MS, preview: previewOf(app, tool, tool.name, JSON.parse(bound)) } };
   }
 
   /** Uses up an approval for this exact call. Returns undefined when the call may go ahead, else what to answer. */
@@ -259,8 +261,8 @@ export class Sdk {
     }
     // The approval is for these arguments and no others.
     if (held.tool !== tool.name || held.input !== canonicalJson(input)) return invalid;
-    // The preview is drawn again from the input, which has just been checked against the sealed one.
-    if (rec.status === "pending") return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk: rec.risk, summary: held.summary, approveUrl: this.approveUrl(id), expiresAt: rec.expiresAt, preview: previewOf(app, tool, tool.name, input) } };
+    // The preview is drawn again from the sealed input (which the call's input has just been checked against).
+    if (rec.status === "pending") return { status: "needs_approval", request: { id, app: app.id, tool: tool.name, risk: rec.risk, summary: held.summary, approveUrl: this.approveUrl(id), expiresAt: rec.expiresAt, preview: previewOf(app, tool, tool.name, JSON.parse(held.input)) } };
     if (rec.status === "denied") return { status: "denied", reason: "person_declined" };
     if (rec.status !== "approved") return invalid;
     // Single use: only one caller moves it from approved to used.
@@ -270,9 +272,11 @@ export class Sdk {
   /**
    * What the approval page shows the person. Only that person (by principal) can read it. `preview` is
    * drawn here from the sealed input the approval is bound to, so it cannot differ from what will run;
-   * `details` is that same input as JSON.
+   * `details` is that same input as JSON. `complete` is false when the preview had to cut something (show
+   * the details too); `reviewable` is false when even the details are too long to show in full, and then
+   * the connector's page does not offer to approve.
    */
-  async getApproval(principal: Principal, id: string): Promise<{ id: string; app: string; appName: string; tool: string; risk: Risk; summary: string; details: string; preview: CardSpec; status: "pending" | "approved" | "denied" | "used" | "expired"; expiresAt: number } | undefined> {
+  async getApproval(principal: Principal, id: string): Promise<{ id: string; app: string; appName: string; tool: string; risk: Risk; summary: string; details: string; preview: CardSpec; complete: boolean; reviewable: boolean; status: "pending" | "approved" | "denied" | "used" | "expired"; expiresAt: number } | undefined> {
     assertPrincipal(principal);
     const rec = typeof id === "string" && id.length <= 64 ? await this.kit.store.getApproval(principal, id) : undefined;
     const app = rec ? this.c.catalog.find((a) => a.id === rec.appId) : undefined;
@@ -280,8 +284,10 @@ export class Sdk {
     try {
       const held = JSON.parse(this.kit.sealer.open("approval", this.fields(principal, rec.appId, id), rec.sealed)) as { input: string; summary: string };
       const input: unknown = JSON.parse(held.input);
-      const preview = app.kind === "api" ? previewOf(app, toolOf(app, rec.tool), rec.tool, input) : fieldsPreview(held.summary, app.name, input);
-      return { id, app: app.id, appName: app.name, tool: rec.tool, risk: rec.risk, summary: held.summary, details: clip(JSON.stringify(input, null, 2), DETAILS_MAX), preview, status: this.kit.now() >= rec.expiresAt ? "expired" : rec.status, expiresAt: rec.expiresAt };
+      const drawn = app.kind === "api" ? previewReportOf(app, toolOf(app, rec.tool), rec.tool, input) : { card: fieldsPreview(held.summary, app.name, input), complete: false };
+      const json = JSON.stringify(input, null, 2);
+      const reviewable = json.length <= DETAILS_MAX;
+      return { id, app: app.id, appName: app.name, tool: rec.tool, risk: rec.risk, summary: held.summary, details: clip(json, DETAILS_MAX), preview: drawn.card, complete: drawn.complete && reviewable, reviewable, status: this.kit.now() >= rec.expiresAt ? "expired" : rec.status, expiresAt: rec.expiresAt };
     } catch {
       return undefined;
     }
