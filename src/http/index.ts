@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Connector } from "../connector.js";
 import { PROVIDER_HELP } from "../catalog/providers.js";
+import { CARD_CSS, toCardHtml } from "../cards/html.js";
 import { ConnectorError, type Principal, samePrincipal } from "../types.js";
 import { withTimeout } from "../util.js";
 
@@ -42,10 +43,13 @@ const SECURITY = {
 
 const PAGE_CSS = "body{font:16px system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#111}button{font:inherit;padding:.6rem 1.2rem;border-radius:.5rem;border:1px solid #111;background:#111;color:#fff;cursor:pointer}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}button{background:#eee;color:#111;border-color:#eee}}";
 
-function page(title: string, body: string, status: number, extra: Record<string, string | string[]> = {}): Response {
+/** What the approval page adds: the preview card's styles, and the exact request folded away under it. */
+const APPROVAL_CSS = `${CARD_CSS}.sc-root{margin:1rem 0}details{margin:1rem 0;font-size:14px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;max-height:24rem;overflow:auto;padding:.75rem;border:1px solid #8884;border-radius:.5rem}`;
+
+function page(title: string, body: string, status: number, extra: Record<string, string | string[]> = {}, css = ""): Response {
   const headers = new Headers({ ...SECURITY, "content-type": "text/html; charset=utf-8" });
   for (const [k, v] of Object.entries(extra)) for (const one of Array.isArray(v) ? v : [v]) headers.append(k, one);
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${PAGE_CSS}</style><body>${body}</body></html>`, { status, headers });
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${PAGE_CSS}${css}</style><body>${body}</body></html>`, { status, headers });
 }
 
 /** Fixed text: it never reflects anything from the request or the server. */
@@ -183,9 +187,9 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const n = form.get("n");
     return cookie && n && cookie === n ? form : null;
   };
-  const withNonce = (html: (nonce: string) => string, status = 200): Response => {
+  const withNonce = (html: (nonce: string) => string, status = 200, css = ""): Response => {
     const nonce = randomBytes(32).toString("base64url");
-    return page("Connector", html(nonce), status, { "set-cookie": setForm(nonce) });
+    return page("Connector", html(nonce), status, { "set-cookie": setForm(nonce) }, css);
   };
 
   const keyPage = async (request: Request, pendingId: string, app: NonNullable<Awaited<ReturnType<Connector["inspectPending"]>>>["app"], me: Principal | null): Promise<Response> => {
@@ -285,12 +289,24 @@ export function createHandlers(connector: Connector, options: HttpOptions): Hand
     const a = id.length > 0 && id.length <= 64 ? await connector.getApproval(me, id) : undefined;
     if (!a) return bad(404);
     const here = `${connector.approvePath}/${encodeURIComponent(id)}`;
+    // The preview is drawn from the sealed input of this approval and written as escaped, script-free HTML.
+    let preview = "";
+    try {
+      preview = toCardHtml(a.preview);
+    } catch {
+      preview = "";
+    }
     const show = (message = "") =>
-      withNonce((nonce) => {
-        const open = a.status === "pending";
-        const verdict = open ? "" : `<p><strong>${a.status === "approved" ? "Approved. The assistant can go ahead." : a.status === "denied" ? "Declined." : a.status === "used" ? "Already done." : "This request has expired."}</strong></p>`;
-        return `<h1>Approve this?</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>The assistant wants to do this in <strong>${esc(a.appName)}</strong> (${esc(a.risk)}):</p><p><strong>${esc(a.summary)}</strong></p><pre>${esc(a.details)}</pre>${verdict}${open ? `<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><button type="submit" name="decision" value="approve">Approve</button> <button type="submit" name="decision" value="decline" style="background:transparent;color:inherit">Decline</button></form>` : ""}`;
-      });
+      withNonce(
+        (nonce) => {
+          const open = a.status === "pending";
+          const verdict = open ? "" : `<p><strong>${a.status === "approved" ? "Approved. The assistant can go ahead." : a.status === "denied" ? "Declined." : a.status === "used" ? "Already done." : "This request has expired."}</strong></p>`;
+          const exact = `<pre>${esc(a.details)}</pre>`;
+          return `<h1>Approve this?</h1>${message ? `<p><strong>${esc(message)}</strong></p>` : ""}<p>The assistant wants to do this in <strong>${esc(a.appName)}</strong> (${esc(a.risk)}):</p><p><strong>${esc(a.summary)}</strong></p>${preview ? `${preview}<details><summary>The exact request</summary>${exact}</details>` : exact}${verdict}${open ? `<form method="post" action="${esc(here)}"><input type="hidden" name="n" value="${esc(nonce)}"><button type="submit" name="decision" value="approve">Approve</button> <button type="submit" name="decision" value="decline" style="background:transparent;color:inherit">Decline</button></form>` : ""}`;
+        },
+        200,
+        APPROVAL_CSS,
+      );
     if (request.method === "GET") return show();
     if (request.method !== "POST") return errorPage(405);
     const form = await readForm(request);

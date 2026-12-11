@@ -1,7 +1,11 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListToolsRequestSchema, McpError, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Connector } from "../connector.js";
+import { toOpenUILang } from "../cards/lang.js";
+import { CARD_RESOURCE_META, CARD_RESOURCE_MIME_TYPE, CARD_RESOURCE_URI, cardResourceHtml } from "../cards/resource.js";
+import { toText } from "../cards/text.js";
+import { cardForResult } from "../sdk/cards.js";
 import { parseToolName } from "../sdk/format.js";
 import type { CallResult, ToolDescriptor } from "../sdk/index.js";
 import type { Principal } from "../types.js";
@@ -39,11 +43,31 @@ function withApprovalArgument(t: ToolDescriptor) {
   return { ...t.inputSchema, properties: props };
 }
 
-function present(result: CallResult, name: string): { isError?: boolean; content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown> } {
-  const text = (t: string, structured?: Record<string, unknown>, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: t }], ...(structured ? { structuredContent: structured } : {}) });
+/**
+ * What a tool says about its card, for MCP Apps hosts: which UI resource draws its results, and that only
+ * the model may call it. The card app is never allowed to call a tool, so nothing in an iframe can start
+ * a read, a write or an approval.
+ */
+const CARD_TOOL_META = Object.freeze({ ui: Object.freeze({ resourceUri: CARD_RESOURCE_URI, visibility: Object.freeze(["model"]) }), "ui/resourceUri": CARD_RESOURCE_URI });
+
+/** The card of an answer in the two forms a host can show: OpenUI Lang for the card app, and plain text. Nothing when there is no card. */
+function drawn(result: CallResult, appName: string | undefined): { card: string; text: string } | undefined {
+  try {
+    const card = cardForResult(result, appName ? { appName } : {});
+    return card ? { card: toOpenUILang(card), text: toText(card) } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function present(result: CallResult, name: string, appName?: string): { isError?: boolean; content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown> } {
+  // `content` is what the model reads, and what a client without cards shows. `structuredContent` is for the host and the card app.
+  const view = drawn(result, appName);
+  const text = (t: string, structured: Record<string, unknown>, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: t }], ...(view || Object.keys(structured).length > 1 ? { structuredContent: { ...structured, ...view } } : {}) });
   switch (result.status) {
     case "ok":
-      return text(JSON.stringify(result.result), undefined);
+      // With a card the result rides along too, for clients that hand the model `structuredContent` in place of `content`.
+      return text(JSON.stringify(result.result), view ? { status: "ok", result: result.result } : { status: "ok" });
     case "needs_approval":
       // Approval is the person's, at a page on the host tied to their session: the agent can only wait and repeat the call.
       return text(
@@ -66,6 +90,11 @@ function present(result: CallResult, name: string): { isError?: boolean; content
  * `Request`, get a `Response`. Tools are named `<app>__<tool>`, only for apps the person has connected, and
  * every call goes through the same policy as `connector.call`. A call that needs approval answers with a
  * message telling the agent the person must approve at a link on this host; the agent cannot approve it.
+ *
+ * It is also an MCP Apps server. Tools that have a card name the `ui://sochen-connector/card` resource, and
+ * their results carry the card as `structuredContent.card` (OpenUI Lang) with a plain-text `text` beside
+ * it, so a host that draws MCP Apps shows the card in a sandboxed iframe and any other client reads the
+ * text. The card app shows and links; it cannot call tools and it cannot approve.
  */
 export function createGateway(connector: Connector, options: GatewayOptions): (request: Request) => Promise<Response> {
   const allowed = new Set(options.allowedOrigins ?? []);
@@ -82,10 +111,18 @@ export function createGateway(connector: Connector, options: GatewayOptions): (r
     if (!principal) return reject(401, "Unauthorized.", { "www-authenticate": options.challenge ?? "Bearer" });
     const who = principal;
 
-    const server = new Server({ name: options.name ?? "sochen-connector", version: options.version ?? "0.5.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: options.name ?? "sochen-connector", version: options.version ?? "0.6.0" }, { capabilities: { tools: {}, resources: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       const tools = await connector.tools(who, { connect: options.offerConnect === true });
-      return { tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: withApprovalArgument(t) as { type: "object" } })) };
+      return { tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: withApprovalArgument(t) as { type: "object" }, ...(t.hasCard || t.kind === "connect" ? { _meta: CARD_TOOL_META } : {}) })) };
+    });
+    // The one UI resource: the card app, the same for everyone, with nothing of the person in it.
+    const resource = { uri: CARD_RESOURCE_URI, name: "card", title: "Card", description: "Draws the cards of tool results and approval previews. It shows and links; it cannot call tools or approve anything.", mimeType: CARD_RESOURCE_MIME_TYPE, _meta: CARD_RESOURCE_META };
+    server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: [resource] }));
+    server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
+    server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
+      if (req.params.uri !== CARD_RESOURCE_URI) throw new McpError(ErrorCode.InvalidParams, "Resource not found.");
+      return { contents: [{ uri: CARD_RESOURCE_URI, mimeType: CARD_RESOURCE_MIME_TYPE, text: cardResourceHtml(), _meta: CARD_RESOURCE_META }] };
     });
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const parsed = parseToolName(req.params.name);
@@ -93,7 +130,7 @@ export function createGateway(connector: Connector, options: GatewayOptions): (r
       const { approval_id, ...input } = (req.params.arguments ?? {}) as Record<string, unknown>;
       // Only a tool the person actually has can run: a name for an app they haven't connected gets the sign-in answer, not a guess.
       const result = await connector.call(who, { ...parsed, input, ...(typeof approval_id === "string" ? { approval: { id: approval_id } } : {}) });
-      return present(result, req.params.name);
+      return present(result, req.params.name, connector.catalog.find((a) => a.id === parsed.app)?.name);
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
